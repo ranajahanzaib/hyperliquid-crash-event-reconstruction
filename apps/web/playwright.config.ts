@@ -12,7 +12,7 @@ export default defineConfig({
   },
   webServer: {
     command:
-      "pnpm build && cp -R .next/static .next/standalone/apps/web/.next/ && cp -R public .next/standalone/apps/web/ && cd .next/standalone/apps/web && PORT=3100 HOSTNAME=127.0.0.1 node server.js",
+      "pnpm build && cp -R .next/static .next/standalone/apps/web/.next/ && if [ -d public ]; then cp -R public .next/standalone/apps/web/; fi && cd .next/standalone/apps/web && PORT=3100 HOSTNAME=127.0.0.1 node server.js",
     url: "http://127.0.0.1:3100",
     env: { CRASH_API_URL: "http://127.0.0.1:8182" },
     reuseExistingServer: false,
