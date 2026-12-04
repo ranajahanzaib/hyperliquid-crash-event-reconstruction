@@ -1,0 +1,27 @@
+# Architecture
+
+## Data flow
+
+The `crash-cli` workspace member downloads only the crash-day fill file and October liquidation file from the pinned Reservoir revision. Partial downloads are retained for resume; finished files are hashed and never rewritten. `inspect` uses Polars lazy Parquet schema inspection and DuckDB row queries to record source coverage and a schema fingerprint.
+
+Normalization stores account-side fills as-is, derives single-count crossed executions, identifies conflicting `trade_id` payloads, and keeps crash-file liquidation flags for reconciliation. Canonical liquidation rows come from the separate monthly source, filtered to Hyperliquid and October 10 UTC. Backstop rows remain in the liquidation table but are not treated as market executions.
+
+DuckDB stores the local analytical tables. The pipeline materializes interval candles and exports queryable Parquet files under `data/aggregates`. Validation writes a TSV and JSON report under `data/quality`. These large and derived files are ignored by Git.
+
+```text
+Reservoir Parquet ──> crash-cli ──> local DuckDB ──> Axum API ──> Next.js App Router
+                         │                │
+                         └── Parquet ─────┴──> manifests and quality reports
+```
+
+## API and runtime
+
+The API opens the database in DuckDB read-only mode and bounds simultaneous analytical requests with a semaphore. The frontend reads the API at request time; when the API or prepared database is unavailable, pages show an explicit empty state instead of substituting sample metrics. `CRASH_DATA_DIR` selects the local data root, and `CRASH_API_URL` selects the API origin for the web server.
+
+## Time and price basis
+
+Source times are UTC instants. Integer epoch milliseconds define UTC candle boundaries. API event timestamps are serialized in UTC. All reconstructed prices are executions from the fill source. There is no October 10 historical order-book or mark-price source in this pipeline.
+
+## Operational boundaries
+
+The project does not introduce an external database server, message broker, hosted analytics service, authentication, or trading actions. Raw source files and the generated local DuckDB/Parquet outputs are not checked into the repository. Docker Compose serves a read-only API over a mounted prepared data directory.

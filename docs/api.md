@@ -1,0 +1,19 @@
+# Read-only API
+
+The Axum service listens on port 8080 by default. All routes are under `/api/v1`. Responses are JSON; timestamps are UTC, execution notionals are quote-asset proxies, and liquidation rows refer to fills.
+
+| Method and path                               | Response                                                                                                       |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/health`                          | Process health                                                                                                 |
+| `GET /api/v1/metadata`                        | Event window and price-basis metadata                                                                          |
+| `GET /api/v1/overview`                        | Derived execution/liquidation summaries and observed BTC one-minute bars                                       |
+| `GET /api/v1/markets?limit=182&sort=volume`   | Market summaries, capped to 500 rows; `sort=drawdown` orders by first-to-last observed return                  |
+| `GET /api/v1/accounts?limit=100&prefix=0xabc` | Participant summaries ranked by account-side turnover; optional hexadecimal address prefix, capped to 500 rows |
+| `GET /api/v1/liquidations?limit=100`          | Largest canonical liquidation fills, capped to 500                                                             |
+| `GET /api/v1/liquidations/summary`            | Event totals, long/short position-side notional, method breakdown, and top market/account concentration        |
+| `GET /api/v1/liquidations/timeline`           | Sparse five-minute UTC liquidation buckets with long/short notional, fill counts, and cumulative notional      |
+| `GET /api/v1/data/quality`                    | Runtime source and validation counts                                                                           |
+
+Analytical routes return `503` with an explanation until local DuckDB tables exist. Invalid account prefixes return `400`. Account-side turnover includes both counterparties to market executions and is not unique market volume. `CRASH_DATA_DIR` selects the directory containing `processed/crash.duckdb`. The API is read-only and limits concurrent analytical requests.
+
+Position-side liquidation totals use the dataset's `direction` suffix. Unknown sides remain unclassified. Market and account concentration are descriptive of observed fill notional; the API does not infer event causality or group fills into unique liquidation events. The five-minute timeline omits empty intervals rather than interpolating them.

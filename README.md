@@ -1,55 +1,135 @@
-# Project Title
+# Crash Reconstruction
 
-[![GitHub license](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE) [![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-brightgreen.svg)](./CONTRIBUTING.md)
+An offline research application for reconstructing Hyperliquid perpetual market activity on **October 10, 2025**. The project downloads the two required Reservoir Parquet files, validates their schemas and row semantics, derives single-count executions and UTC-aligned candles, and serves the resulting DuckDB data through a read-only Rust API.
 
-One-line description of what this project does and who it's for.
+![Crash Reconstruction overview](docs/screenshots/overview.png)
 
-## Features
+## Feature gallery
 
-- Feature one
-- Feature two
-- Feature three
+Captured from the running local application against the prepared October 10, 2025 DuckDB dataset (`17,629,682` account-side records, `8,814,841` canonical executions, `394,452` canonical liquidation fills):
 
-## Getting Started
+- **Point-in-time crash replay (`/replay`)** — Scrub or play back observed 1-minute BTC-PERP execution candles chronologically in UTC without exposing bars past the cursor:
 
-### Prerequisites
+  ![Crash replay at 21:56 UTC](docs/screenshots/replay.png)
 
-List anything the user needs to have installed before they can use this project.
+- **Market explorer (`/markets`)** — Execution counts, quote notional proxies, participating accounts, and first-to-last observed returns across all `182` markets:
 
-### Installation
+  ![Market explorer table](docs/screenshots/markets.png)
+
+- **Liquidation analysis (`/liquidations`)** — Five-minute liquidation intensity, long vs. short position side breakdown, cumulative fill notional, market vs. backstop split, and fill-level concentration:
+
+  ![Liquidation analysis](docs/screenshots/liquidations.png)
+
+- **Participant investigation (`/accounts`)** — Pseudonymous account-side turnover, realized PnL, fees, and liquidation fill totals with prefix search:
+
+  ![Participant investigation](docs/screenshots/accounts.png)
+
+- **Dataset & data quality (`/data`)** — Row counts, invariant checks, and published-total reconciliation:
+
+  ![Dataset and data quality](docs/screenshots/data-quality.png)
+
+- **Responsive mobile layout** — Collapsible navigation drawer and mobile-adapted KPI grid:
+
+  ![Crash Reconstruction mobile overview](docs/screenshots/overview-mobile.png)
+
+## What is included
+
+- A resumable Rust source downloader with pinned repository revision, checksums, manifests, and Polars Parquet schema inspection.
+- DuckDB normalization that preserves account-side records, deduplicates crossed executions by `trade_id`, and retains canonical market and backstop liquidation fills separately.
+- Execution-derived 1s, 5s, 15s, 30s, 1m, 5m, 15m, and 1h OHLCV candles. Missing intervals remain missing; prices are execution prices, not mark prices.
+- A versioned, read-only Axum API for overview, market summaries, liquidation fills, participant summaries, and data-quality reconciliation.
+- A dark, responsive Next.js research interface with overview, replay, market, liquidation, participant investigation, methodology, and data-quality pages. The replay reveals only bars through its current cursor.
+- Rust unit tests and Playwright coverage for navigation, empty states, replay controls, methodology, and mobile navigation.
+
+## Dataset and attribution
+
+The app uses only the required files from [Hydromancer / hyperliquid-reservoir](https://huggingface.co/datasets/Hydromancer/hyperliquid-reservoir):
+
+- `crash_fills/fills_2025-10-10.parquet`
+- `liquidations/liquidations_2025-10.parquet`
+
+The dataset page lists CC BY 4.0. Source field findings, counting rules, observed coverage, and the published-total reconciliation are documented in [dataset-schema.md](docs/dataset-schema.md). Raw files and generated databases are excluded from Git.
+
+The upstream historical dataset remains subject to its own CC BY 4.0 terms; the software license does not replace or relicense that data.
+
+## Requirements
+
+- Rust stable
+- Node.js 20+ and pnpm
+- About 10 GB working space for the downloaded Parquet, local DuckDB, materialized Parquet, and build outputs
+
+## Prepare and run
 
 ```bash
-# Clone the repository
-git clone https://github.com/username/repo-name.git
-cd repo-name
-
-# Install dependencies
-# add your install command here
+make setup
+make data
+make dev
 ```
 
-### Usage
+The web app uses port 3000 and the API uses port 8080. The API binds to loopback by default; set `CRASH_API_BIND` only when another host or container must reach it. Set `CRASH_DATA_DIR` to move the local `data` directory. `make data` fetches only the two required source files and prepares all derived tables.
+
+Individual pipeline stages are available:
 
 ```bash
-# Add your run command here
+cargo run --release -p crash-cli -- inspect
+cargo run --release -p crash-cli -- download
+cargo run --release -p crash-cli -- normalize
+cargo run --release -p crash-cli -- reconstruct
+cargo run --release -p crash-cli -- aggregate
+cargo run --release -p crash-cli -- validate
+cargo run --release -p crash-cli -- benchmark
 ```
 
-## Contributing
+## Development checks
 
-We'd love to accept your patches and contributions to this project. There are just a few guidelines you need to follow.
+```bash
+make test
+make lint
+make build
+make benchmark
+```
 
-### [Code of Conduct](./CODE_OF_CONDUCT.md)
+Playwright uses a separate standalone server and an unavailable API port so no-data states are deterministic. To run it locally, install Chromium with `pnpm --filter web exec playwright install chromium`, then use `pnpm --filter web test:e2e`.
 
-This project follows the [Contributor Covenant](https://www.contributor-covenant.org/) as its Code of Conduct, and we expect all project participants to adhere to it. Kindly read the [full guide](./CODE_OF_CONDUCT.md) to understand what actions will not be tolerated.
+## Docker
 
-### [Contributing Guide](./CONTRIBUTING.md)
+Build the API and frontend using Docker Compose:
 
-Read our [contributing guide](./CONTRIBUTING.md) to learn about our development process, how to propose bug fixes and improvements, and how to build and test your changes to the project.
+```bash
+make data
+docker compose up --build
+```
 
-### Issues
+The API mounts the prepared `data` directory read-only. The app listens on 3000 and the API on 8080; both host ports are bound to `127.0.0.1` by default.
 
-Feel free to submit issues and enhancement requests. Use the template provided when creating an issue to ensure your request is clear and actionable.
+## Architecture
 
-See the open issues for a complete list of proposed features (and known issues).
+```text
+Hugging Face Parquet
+        │
+        ▼
+Rust CLI ── Polars schema inspection ── DuckDB normalization and aggregation
+                                               │
+                                               ▼
+                                      Axum read-only API
+                                               │
+                                               ▼
+                                   Next.js research interface
+```
+
+See [architecture](docs/architecture.md), [API](docs/api.md), [methodology](docs/methodology.md), and [limitations](docs/limitations.md).
+
+## Project policies
+
+See [contribution guidance](CONTRIBUTING.md), the [Code of Conduct](CODE_OF_CONDUCT.md), and the [security reporting policy](.github/SECURITY.md).
+
+## Measured query timings
+
+`make benchmark` runs a small set of local queries against the prepared database and writes machine-readable output to `data/quality/benchmark.json`. The measured run and its limitations are recorded in [benchmark-results.md](docs/benchmark-results.md). Each query is timed once, with cache state uncontrolled; these timings are a reproducibility aid, not a comparative performance claim.
+
+## Reproducibility
+
+The downloader pins a Hugging Face repository revision and records the source URL, retrieval time, file size, SHA-256, schema fingerprint, row count, observed timestamp range, and processing status in local manifests. The generated database and aggregate Parquet can be deleted and rebuilt by rerunning `make data`.
 
 ## License & Custom Work
 
