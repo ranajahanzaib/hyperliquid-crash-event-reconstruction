@@ -1,0 +1,21 @@
+import { defineConfig, devices } from "@playwright/test";
+
+export default defineConfig({
+  testDir: "./e2e",
+  fullyParallel: true,
+  retries: process.env.CI ? 2 : 0,
+  reporter: process.env.CI ? "github" : "list",
+  use: {
+    baseURL: "http://127.0.0.1:3100",
+    trace: "retain-on-failure",
+    ...devices["Desktop Chrome"],
+  },
+  webServer: {
+    command:
+      "pnpm build && cp -R .next/static .next/standalone/apps/web/.next/ && cp -R public .next/standalone/apps/web/ && cd .next/standalone/apps/web && PORT=3100 HOSTNAME=127.0.0.1 node server.js",
+    url: "http://127.0.0.1:3100",
+    env: { CRASH_API_URL: "http://127.0.0.1:8182" },
+    reuseExistingServer: false,
+    timeout: 120_000,
+  },
+});

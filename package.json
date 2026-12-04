@@ -1,0 +1,19 @@
+{
+  "name": "crash-reconstruction",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Historical reconstruction of Hyperliquid perpetual market activity on October 10, 2025.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ranajahanzaib/hyperliquid-crash-event-reconstruction.git"
+  },
+  "packageManager": "pnpm@10.6.3",
+  "scripts": {
+    "dev": "pnpm --filter web dev",
+    "build": "pnpm --filter web build",
+    "lint": "pnpm --filter web lint",
+    "typecheck": "pnpm --filter web exec tsc --noEmit",
+    "test:e2e": "pnpm --filter web test:e2e"
+  }
+}
