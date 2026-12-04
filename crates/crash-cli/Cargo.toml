@@ -1,0 +1,19 @@
+[package]
+name = "crash-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "crash-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+duckdb.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+chrono.workspace = true
+polars.workspace = true

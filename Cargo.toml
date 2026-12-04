@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/domain", "crates/crash-cli", "apps/api"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+anyhow = "*"
+clap = { version = "*", features = ["derive"] }
+duckdb = { version = "*", features = ["bundled"] }
+reqwest = { version = "*", features = ["blocking", "json"] }
+serde = { version = "*", features = ["derive"] }
+serde_json = "*"
+sha2 = "*"
+chrono = { version = "*", features = ["serde"] }
+polars = { version = "*", default-features = false, features = ["lazy", "parquet", "dtype-datetime", "dtype-decimal"] }
+axum = "*"
+tokio = { version = "*", features = ["full"] }
+tower-http = { version = "*", features = ["cors", "trace"] }
