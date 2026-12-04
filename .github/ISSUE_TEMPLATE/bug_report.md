@@ -1,26 +1,28 @@
 ---
 name: Bug report
 about: Create a report to help us improve
-title: ''
+title: ""
 labels: bug
-assignees: ''
+assignees: ""
 ---
 
-**Describe the bug**
-A clear and concise description of what the bug is.
+## What happened?
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. See error
+Describe the observed behavior and what you expected instead.
 
-**Expected behavior**
-A clear and concise description of what you expected to happen.
+## Steps to reproduce
 
-**Environment**
-- OS: [e.g. macOS 26.4.1, Windows 11, Ubuntu 24.04.4]
-- Version: [e.g. 1.0.0]
+1. Describe the first step.
+2. Describe the next step.
 
-**Additional context**
-Add any other context or screenshots here.
+## Relevant data or output
+
+Include the affected route, command, error message, or a small redacted example. Do not attach credentials or private data.
+
+## Environment
+
+Include the operating system, Rust version, Node.js version, and application revision when relevant.
+
+## Additional context
+
+Add relevant screenshots or details.
