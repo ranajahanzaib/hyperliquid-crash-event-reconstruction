@@ -6,8 +6,10 @@ use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
+mod handlers;
+
 #[derive(Clone)]
-struct App {
+pub(crate) struct App {
     db: PathBuf,
     permits: Arc<Semaphore>,
 }
@@ -21,11 +23,11 @@ struct AccountQuery {
     limit: Option<usize>,
     prefix: Option<String>,
 }
-fn connect(state: &App) -> duckdb::Result<Connection> {
+pub(crate) fn connect(state: &App) -> duckdb::Result<Connection> {
     let config = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
     Connection::open_with_flags(&state.db, config)
 }
-fn data_error(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
+pub(crate) fn data_error(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(
@@ -200,27 +202,6 @@ async fn accounts(
         Err(e) => data_error(e).into_response(),
     }
 }
-async fn liquidations(
-    axum::extract::State(s): axum::extract::State<App>,
-    Query(p): Query<MarketQuery>,
-) -> impl IntoResponse {
-    let _permit = s.permits.acquire().await.unwrap();
-    let limit = p.limit.unwrap_or(100).clamp(1, 500);
-    let result = (|| -> duckdb::Result<Vec<Value>> {
-        let c = connect(&s)?;
-        let mut q=c.prepare("SELECT timestamp::VARCHAR,coin,address,direction,liquidation_method,price,size,realized_pnl,trade_id FROM liquidation_fills ORDER BY abs(price*size) DESC LIMIT ?")?;
-        let mut rows = q.query([limit as i64])?;
-        let mut out = vec![];
-        while let Some(r) = rows.next()? {
-            let price: f64 = r.get(5)?;
-            let size: f64 = r.get(6)?;
-            out.push(json!({"timestamp":r.get::<_,String>(0)?,"market":r.get::<_,String>(1)?,"account":r.get::<_,String>(2)?,"direction":r.get::<_,String>(3)?,"method":r.get::<_,Option<String>>(4)?,"price":price,"size":size,"notional":(price*size).abs(),"realizedPnl":r.get::<_,Option<f64>>(7)?,"tradeId":r.get::<_,u64>(8)?.to_string()}));
-        }
-        Ok(out)
-    })();
-    match result{Ok(v)=>Json(json!({"data":v,"count":v.len(),"units":{"notional":"USDC proxy per fill"},"warning":"Rows are liquidation fills, not unique liquidation events."})).into_response(),Err(e)=>data_error(e).into_response()}
-}
-
 async fn liquidation_summary(
     axum::extract::State(s): axum::extract::State<App>,
 ) -> impl IntoResponse {
@@ -277,32 +258,6 @@ async fn liquidation_summary(
     }
 }
 
-async fn liquidation_timeline(
-    axum::extract::State(s): axum::extract::State<App>,
-) -> impl IntoResponse {
-    let _permit = s.permits.acquire().await.unwrap();
-    let result = (|| -> duckdb::Result<Vec<Value>> {
-        let c = connect(&s)?;
-        let mut q = c.prepare(
-            "SELECT epoch_ms(timestamp)-epoch_ms(timestamp)%300000 AS bucket,\
-             sum(abs(price*size)),\
-             sum(CASE WHEN regexp_matches(direction,'Long$') THEN abs(price*size) ELSE 0 END),\
-             sum(CASE WHEN regexp_matches(direction,'Short$') THEN abs(price*size) ELSE 0 END),count(*)\
-             FROM liquidation_fills GROUP BY 1 ORDER BY 1",
-        )?;
-        let mut rows = q.query([])?;
-        let mut cumulative = 0.0;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            let timestamp = r.get::<_, i64>(0)?;
-            let notional = r.get::<_, f64>(1)?;
-            cumulative += notional;
-            out.push(json!({"timestampMs":timestamp,"notional":notional,"longNotional":r.get::<_,f64>(2)?,"shortNotional":r.get::<_,f64>(3)?,"fills":r.get::<_,i64>(4)?,"cumulativeNotional":cumulative}));
-        }
-        Ok(out)
-    })();
-    match result { Ok(v) => Json(json!({"interval":"5m","data":v,"units":{"notional":"USDC price × size proxy"},"warning":"Empty intervals are omitted; cumulative values include observed fills through each bucket."})).into_response(), Err(e) => data_error(e).into_response() }
-}
 #[tokio::main]
 async fn main() {
     let root = PathBuf::from(std::env::var_os("CRASH_DATA_DIR").unwrap_or_else(|| "data".into()));
@@ -316,9 +271,25 @@ async fn main() {
         .route("/api/v1/overview", get(overview))
         .route("/api/v1/markets", get(markets))
         .route("/api/v1/accounts", get(accounts))
-        .route("/api/v1/liquidations", get(liquidations))
+        .route("/api/v1/accounts/{address}", get(handlers::account_detail))
+        .route(
+            "/api/v1/accounts/{address}/activity",
+            get(handlers::account_activity),
+        )
+        .route("/api/v1/liquidations", get(handlers::liquidations))
         .route("/api/v1/liquidations/summary", get(liquidation_summary))
-        .route("/api/v1/liquidations/timeline", get(liquidation_timeline))
+        .route(
+            "/api/v1/liquidations/timeline",
+            get(handlers::liquidation_timeline),
+        )
+        .route(
+            "/api/v1/liquidations/distribution",
+            get(handlers::liquidation_distribution),
+        )
+        .route(
+            "/api/v1/liquidations/markets",
+            get(handlers::liquidation_markets),
+        )
         .route("/api/v1/data/quality", get(quality))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
