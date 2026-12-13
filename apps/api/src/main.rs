@@ -22,7 +22,10 @@ struct MarketQuery {
 #[derive(Deserialize)]
 struct AccountQuery {
     limit: Option<usize>,
+    offset: Option<usize>,
     prefix: Option<String>,
+    sort: Option<String>,
+    order: Option<String>,
 }
 pub(crate) fn connect(state: &App) -> duckdb::Result<Connection> {
     let config = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
@@ -199,9 +202,32 @@ async fn accounts(
     } else {
         format!("a.address ILIKE '{prefix}%'")
     };
-    let limit = p.limit.unwrap_or(100).clamp(1, 500);
+    let limit = p.limit.unwrap_or(50).clamp(1, 500);
+    let offset = p.offset.unwrap_or(0);
+    if offset > 100_000 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"offset exceeds the supported maximum"})),
+        )
+            .into_response();
+    }
+    let sort = match p.sort.as_deref() {
+        Some("address") => "a.address",
+        Some("fillRows") => "a.fill_count",
+        Some("markets") => "a.markets",
+        Some("realizedPnl") => "a.realized_pnl",
+        Some("fees") => "a.fees",
+        Some("liquidationFills") => "l.liquidation_fills",
+        Some("liquidationNotional") => "l.liquidation_notional",
+        _ => "a.turnover",
+    };
+    let order = match p.order.as_deref() {
+        Some("asc") => "ASC",
+        _ => "DESC",
+    };
     let sql = format!(
-        "WITH a AS (SELECT address,count(*) fill_count,count(DISTINCT coin) markets,sum(abs(price*size)) turnover,sum(coalesce(realized_pnl,0)) realized_pnl,sum(abs(coalesce(fee,0))) fees FROM account_fills GROUP BY address), l AS (SELECT address,count(*) liquidation_fills,sum(abs(price*size)) liquidation_notional FROM liquidation_fills GROUP BY address) SELECT a.address,a.fill_count,a.markets,a.turnover,a.realized_pnl,a.fees,coalesce(l.liquidation_fills,0),coalesce(l.liquidation_notional,0) FROM a LEFT JOIN l USING(address) WHERE {filter} ORDER BY a.turnover DESC LIMIT {limit}"
+        "WITH a AS (SELECT address,count(*) fill_count,count(DISTINCT coin) markets,sum(abs(price*size)) turnover,sum(coalesce(realized_pnl,0)) realized_pnl,sum(abs(coalesce(fee,0))) fees FROM account_fills GROUP BY address), l AS (SELECT address,count(*) liquidation_fills,sum(abs(price*size)) liquidation_notional FROM liquidation_fills GROUP BY address) SELECT a.address,a.fill_count,a.markets,a.turnover,a.realized_pnl,a.fees,coalesce(l.liquidation_fills,0),coalesce(l.liquidation_notional,0) FROM a LEFT JOIN l USING(address) WHERE {filter} ORDER BY {sort} {order} NULLS LAST,a.address ASC LIMIT {} OFFSET {offset}",
+        limit + 1
     );
     let result = (|| -> duckdb::Result<Vec<Value>> {
         let c = connect(&s)?;
@@ -218,7 +244,11 @@ async fn accounts(
         Ok(out)
     })();
     match result {
-        Ok(data) => Json(json!({"data":data,"count":data.len(),"warning":"Account-side turnover includes both sides of market executions; it is not unique market volume. Addresses are pseudonymous source identifiers."})).into_response(),
+        Ok(mut data) => {
+            let has_more = data.len() > limit;
+            data.truncate(limit);
+            Json(json!({"data":data,"count":data.len(),"limit":limit,"offset":offset,"hasMore":has_more,"sort":p.sort.unwrap_or_else(||"turnover".into()),"order":order.to_lowercase(),"warning":"Account-side turnover includes both sides of market executions; it is not unique market volume. Addresses are pseudonymous source identifiers."})).into_response()
+        }
         Err(e) => data_error(e).into_response(),
     }
 }
