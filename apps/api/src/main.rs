@@ -202,62 +202,6 @@ async fn accounts(
         Err(e) => data_error(e).into_response(),
     }
 }
-async fn liquidation_summary(
-    axum::extract::State(s): axum::extract::State<App>,
-) -> impl IntoResponse {
-    let _permit = s.permits.acquire().await.unwrap();
-    let result = (|| -> duckdb::Result<Value> {
-        let c = connect(&s)?;
-        let mut q = c.prepare(
-            "SELECT count(*),sum(abs(price*size)),count(DISTINCT address),count(DISTINCT coin),\
-             sum(CASE WHEN regexp_matches(direction,'Long$') THEN abs(price*size) ELSE 0 END),\
-             sum(CASE WHEN regexp_matches(direction,'Short$') THEN abs(price*size) ELSE 0 END),\
-             sum(CASE WHEN liquidation_method='market' THEN abs(price*size) ELSE 0 END),\
-             sum(CASE WHEN liquidation_method='backstop' THEN abs(price*size) ELSE 0 END),\
-             sum(CASE WHEN liquidation_method IS NULL OR liquidation_method NOT IN ('market','backstop') THEN abs(price*size) ELSE 0 END)\
-             FROM liquidation_fills",
-        )?;
-        let mut rows = q.query([])?;
-        let x = rows.next()?.unwrap();
-        let mut methods = c.prepare(
-            "SELECT coalesce(liquidation_method,'unknown'),count(*),sum(abs(price*size)) FROM liquidation_fills GROUP BY 1 ORDER BY 3 DESC",
-        )?;
-        let mut method_rows = methods.query([])?;
-        let mut by_method = Vec::new();
-        while let Some(r) = method_rows.next()? {
-            by_method.push(json!({"method":r.get::<_,String>(0)?,"fills":r.get::<_,i64>(1)?,"notional":r.get::<_,f64>(2)?}));
-        }
-        let mut markets = c.prepare(
-            "SELECT coin,count(*),sum(abs(price*size)) FROM liquidation_fills GROUP BY coin ORDER BY 3 DESC LIMIT 10",
-        )?;
-        let mut market_rows = markets.query([])?;
-        let mut top_markets = Vec::new();
-        while let Some(r) = market_rows.next()? {
-            top_markets.push(json!({"market":r.get::<_,String>(0)?,"fills":r.get::<_,i64>(1)?,"notional":r.get::<_,f64>(2)?}));
-        }
-        let mut accounts = c.prepare(
-            "SELECT address,count(*),sum(abs(price*size)) FROM liquidation_fills GROUP BY address ORDER BY 3 DESC LIMIT 10",
-        )?;
-        let mut account_rows = accounts.query([])?;
-        let mut top_accounts = Vec::new();
-        while let Some(r) = account_rows.next()? {
-            top_accounts.push(json!({"address":r.get::<_,String>(0)?,"fills":r.get::<_,i64>(1)?,"notional":r.get::<_,f64>(2)?}));
-        }
-        Ok(json!({
-            "fills":x.get::<_,i64>(0)?,"notional":x.get::<_,Option<f64>>(1)?,"accounts":x.get::<_,i64>(2)?,"markets":x.get::<_,i64>(3)?,
-            "longNotional":x.get::<_,Option<f64>>(4)?,"shortNotional":x.get::<_,Option<f64>>(5)?,
-            "marketNotional":x.get::<_,Option<f64>>(6)?,"backstopNotional":x.get::<_,Option<f64>>(7)?,"unknownMethodNotional":x.get::<_,Option<f64>>(8)?,
-            "byMethod":by_method,"topMarkets":top_markets,"topAccounts":top_accounts,
-            "units":{"notional":"USDC price × size proxy"},"sideSemantics":"Position direction suffix (Long/Short); unknown values remain unclassified.",
-            "warning":"Fill counts are not unique liquidation events; concentration is descriptive and does not imply causation."
-        }))
-    })();
-    match result {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => data_error(e).into_response(),
-    }
-}
-
 #[tokio::main]
 async fn main() {
     let root = PathBuf::from(std::env::var_os("CRASH_DATA_DIR").unwrap_or_else(|| "data".into()));
@@ -277,7 +221,10 @@ async fn main() {
             get(handlers::account_activity),
         )
         .route("/api/v1/liquidations", get(handlers::liquidations))
-        .route("/api/v1/liquidations/summary", get(liquidation_summary))
+        .route(
+            "/api/v1/liquidations/summary",
+            get(handlers::liquidation_summary),
+        )
         .route(
             "/api/v1/liquidations/timeline",
             get(handlers::liquidation_timeline),
@@ -289,6 +236,14 @@ async fn main() {
         .route(
             "/api/v1/liquidations/markets",
             get(handlers::liquidation_markets),
+        )
+        .route(
+            "/api/v1/liquidations/heatmap",
+            get(handlers::liquidation_heatmap),
+        )
+        .route(
+            "/api/v1/liquidations/impact",
+            get(handlers::liquidation_impact),
         )
         .route("/api/v1/data/quality", get(quality))
         .layer(CorsLayer::permissive())
