@@ -7,7 +7,7 @@ The Axum service listens on port 8080 by default. All routes are under `/api/v1`
 | `GET /api/v1/health`                          | Process health                                                                                                 |
 | `GET /api/v1/metadata`                        | Event window and price-basis metadata                                                                          |
 | `GET /api/v1/overview`                        | Derived execution/liquidation summaries and observed BTC one-minute bars                                       |
-| `GET /api/v1/markets?limit=182&sort=volume`   | Market summaries, capped to 500 rows; `sort=drawdown` orders by first-to-last observed return                  |
+| `GET /api/v1/markets?limit=182&sort=volume`   | Market summaries, five-minute price sparkline, liquidation totals, capped to 500; `sort=drawdown` orders by return |
 | `GET /api/v1/accounts?limit=100&prefix=0xabc` | Participant summaries ranked by account-side turnover; optional hexadecimal address prefix, capped to 500 rows |
 | `GET /api/v1/liquidations?limit=100`          | Largest canonical liquidation fills, capped to 500                                                             |
 | `GET /api/v1/liquidations/summary`            | Event totals, long/short position-side notional, method breakdown, and top market/account concentration        |

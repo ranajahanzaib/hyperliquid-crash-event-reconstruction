@@ -1,99 +1,32 @@
 import { Shell } from "../components";
-type Row = {
-  market: string;
-  trades: number;
-  quoteNotional: number;
-  accounts: number;
-  open: number;
-  close: number;
-  low: number;
-  high: number;
-  returnPct: number;
-};
-async function load(): Promise<Row[]> {
+import { MarketExplorer, type MarketExplorerState, type MarketRow } from "./MarketExplorer";
+
+type Search = Record<string, string | string[] | undefined>;
+
+async function load(): Promise<MarketRow[]> {
   try {
-    const r = await fetch(
-      `${process.env.CRASH_API_URL ?? "http://localhost:8080"}/api/v1/markets?limit=182`,
-      { cache: "no-store" },
-    );
+    const r = await fetch(`${process.env.CRASH_API_URL ?? "http://localhost:8080"}/api/v1/markets?limit=500`, { cache: "no-store" });
     if (r.ok) return (await r.json()).data;
-  } catch {}
+  } catch { /* The data service may not be running in a fresh checkout. */ }
   return [];
 }
-const money = (n: number) =>
-  n >= 1e9
-    ? `$${(n / 1e9).toFixed(2)}B`
-    : n >= 1e6
-      ? `$${(n / 1e6).toFixed(1)}M`
-      : `$${n.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
-export default async function Markets() {
-  const rows = await load();
-  return (
-    <Shell active="/markets">
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">
-            UNIVERSE <span>·</span> OCTOBER 10 UTC
-          </div>
-          <h1>Market explorer</h1>
-          <p className="subtitle">
-            Observed execution outcomes across markets present in the source
-          </p>
-        </div>
-      </div>
-      <div className="coverage-line">
-        <span className="coverage-pill">
-          <i />{" "}
-          {rows.length ? `${rows.length} MARKETS LOADED` : "DATA NOT PREPARED"}
-        </span>
-        <span>Return is first-to-last observed execution price</span>
-      </div>
-      <section className="panel table-panel">
-        <div className="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Market</th>
-                <th>Executions</th>
-                <th>Notional*</th>
-                <th>Accounts</th>
-                <th>First price</th>
-                <th>Last price</th>
-                <th>Observed return</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((x) => (
-                <tr key={x.market}>
-                  <td className="market-name">{x.market}</td>
-                  <td className="mono">{x.trades.toLocaleString()}</td>
-                  <td className="mono">{money(x.quoteNotional)}</td>
-                  <td className="mono">{x.accounts.toLocaleString()}</td>
-                  <td className="mono">{x.open.toPrecision(6)}</td>
-                  <td className="mono">{x.close.toPrecision(6)}</td>
-                  <td
-                    className={`mono ${x.returnPct < 0 ? "negative-text" : "positive-text"}`}
-                  >
-                    {x.returnPct.toFixed(2)}%
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        {!rows.length && (
-          <div className="table-empty">
-            No processed market data is available. Run{" "}
-            <code>cargo run --release -p crash-cli -- prepare</code> to derive
-            the table from the verified source files.
-          </div>
-        )}
-        <p className="table-caption">
-          * Price × size quote notional proxy across one-per-trade crossed
-          executions, including market liquidations and excluding backstop
-          transfers. This is not mark-price performance.
-        </p>
-      </section>
-    </Shell>
-  );
+
+const first = (value: string | string[] | undefined) => Array.isArray(value) ? value[0] ?? "" : value ?? "";
+
+export default async function Markets({ searchParams }: { searchParams: Promise<Search> }) {
+  const [rows, query] = await Promise.all([load(), searchParams]);
+  const sort = first(query.sort);
+  const initial: MarketExplorerState = {
+    query: first(query.q), market: first(query.market), minNotional: first(query.minNotional), maxNotional: first(query.maxNotional),
+    minReturn: first(query.minReturn), maxReturn: first(query.maxReturn), sort: ["market", "trades", "quoteNotional", "liquidations", "liquidationNotional", "accounts", "returnPct"].includes(sort) ? sort : "quoteNotional",
+    direction: first(query.direction) === "asc" ? "asc" : "desc", page: Math.max(1, Number(first(query.page)) || 1),
+    area: first(query.area) === "liquidationNotional" ? "liquidationNotional" : "quoteNotional",
+    color: first(query.color) === "drawdown" ? "drawdown" : "returnPct",
+    selected: first(query.selected).split(",").filter(Boolean).slice(0, 4),
+  };
+
+  return <Shell active="/markets">
+    <div className="page-heading"><div><div className="eyebrow">UNIVERSE <span>·</span> OCTOBER 10 UTC</div><h1>Market explorer</h1><p className="subtitle">Search, compare, and inspect observed execution outcomes across markets</p></div></div>
+    <MarketExplorer rows={rows} initial={initial}/>
+  </Shell>;
 }
