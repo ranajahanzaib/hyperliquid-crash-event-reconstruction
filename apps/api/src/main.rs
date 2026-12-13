@@ -7,6 +7,7 @@ use tokio::sync::Semaphore;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 mod handlers;
+mod trade_handlers;
 
 #[derive(Clone)]
 pub(crate) struct App {
@@ -239,6 +240,13 @@ async fn main() {
             "/api/v1/accounts/{address}/activity",
             get(handlers::account_activity),
         )
+        .route("/api/v1/trades", get(trade_handlers::trades))
+        .route(
+            "/api/v1/trades/distribution",
+            get(trade_handlers::distribution),
+        )
+        .route("/api/v1/trades/flow", get(trade_handlers::flow))
+        .route("/api/v1/trades/large", get(trade_handlers::large))
         .route("/api/v1/liquidations", get(handlers::liquidations))
         .route(
             "/api/v1/liquidations/summary",
