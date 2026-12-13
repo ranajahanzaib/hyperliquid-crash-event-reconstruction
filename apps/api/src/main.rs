@@ -2,7 +2,7 @@ use axum::{Json, Router, extract::Query, http::StatusCode, response::IntoRespons
 use duckdb::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
@@ -110,7 +110,7 @@ async fn markets(
     };
     let limit = p.limit.unwrap_or(182).clamp(1, 500);
     let sql = format!(
-        "WITH e AS (SELECT coin,count(*) trades,sum(abs(price*size)) notional,first(price ORDER BY timestamp,trade_id) first_px,last(price ORDER BY timestamp,trade_id) last_px,min(price) low,max(price) high FROM market_executions GROUP BY coin), p AS (SELECT coin,count(DISTINCT address) accounts FROM account_fills GROUP BY coin) SELECT e.coin,e.trades,e.notional,coalesce(p.accounts,0),e.first_px,e.last_px,e.low,e.high,(e.last_px/e.first_px-1)*100 return_pct FROM e LEFT JOIN p USING(coin) ORDER BY {sort} LIMIT {limit}"
+        "WITH e AS (SELECT coin,count(*) trades,sum(abs(price*size)) notional,first(price ORDER BY timestamp,trade_id) first_px,last(price ORDER BY timestamp,trade_id) last_px,min(price) low,max(price) high FROM market_executions GROUP BY coin), p AS (SELECT coin,count(DISTINCT address) accounts FROM account_fills GROUP BY coin), l AS (SELECT coin,count(*) liquidation_fills,sum(abs(price*size)) liquidation_notional FROM liquidation_fills GROUP BY coin) SELECT e.coin,e.trades,e.notional,coalesce(p.accounts,0),e.first_px,e.last_px,e.low,e.high,(e.last_px/e.first_px-1)*100 return_pct,coalesce(l.liquidation_fills,0),coalesce(l.liquidation_notional,0) FROM e LEFT JOIN p USING(coin) LEFT JOIN l USING(coin) ORDER BY {sort} LIMIT {limit}"
     );
     let result = (|| -> duckdb::Result<Vec<Value>> {
         let c = connect(&s)?;
@@ -120,7 +120,26 @@ async fn markets(
         while let Some(r) = rows.next()? {
             let a: f64 = r.get(4)?;
             let b: f64 = r.get(5)?;
-            out.push(json!({"market":r.get::<_,String>(0)?,"trades":r.get::<_,i64>(1)?,"quoteNotional":r.get::<_,f64>(2)?,"accounts":r.get::<_,i64>(3)?,"open":a,"close":b,"low":r.get::<_,f64>(6)?,"high":r.get::<_,f64>(7)?,"returnPct":(b/a-1.0)*100.0}));
+            out.push(json!({"market":r.get::<_,String>(0)?,"trades":r.get::<_,i64>(1)?,"quoteNotional":r.get::<_,f64>(2)?,"accounts":r.get::<_,i64>(3)?,"open":a,"close":b,"low":r.get::<_,f64>(6)?,"high":r.get::<_,f64>(7)?,"returnPct":(b/a-1.0)*100.0,"liquidations":r.get::<_,i64>(10)?,"liquidationNotional":r.get::<_,f64>(11)?,"sparkline":[]}));
+        }
+        let mut candle_query = c.prepare(
+            "SELECT coin,timestamp_ms,close,high,low FROM candles_5m ORDER BY coin,timestamp_ms",
+        )?;
+        let mut candle_rows = candle_query.query([])?;
+        let mut sparklines: HashMap<String, Vec<Value>> = HashMap::new();
+        while let Some(r) = candle_rows.next()? {
+            let market: String = r.get(0)?;
+            sparklines.entry(market).or_default().push(json!({
+                "timestampMs": r.get::<_, i64>(1)?, "close": r.get::<_, f64>(2)?,
+                "high": r.get::<_, f64>(3)?, "low": r.get::<_, f64>(4)?
+            }));
+        }
+        for row in &mut out {
+            if let Some(market) = row["market"].as_str()
+                && let Some(points) = sparklines.remove(market)
+            {
+                row["sparkline"] = json!(points);
+            }
         }
         Ok(out)
     })();
