@@ -10,6 +10,7 @@ type ImpactPoint = HeatPoint & { priceChangePct: number | null };
 type Row = { timestamp: string; market: string; account: string; direction: string; method: string | null; price: number; size: number; notional: number; realizedPnl: number | null };
 type Distribution = { bucket: string; fills: number; notional: number; fillShare: number; notionalShare: number }[];
 type Payload<T> = { data: T; error?: string; warning?: string };
+type LoadedData = { summary: Summary; timeline: Point[]; heatmap: HeatPoint[]; impact: ImpactPoint[]; distribution: Distribution; rows: Row[] };
 
 const blank: Filters = { market: "", from: "", to: "", side: "", method: "", min: "", max: "", account: "" };
 const emptySummary: Summary = { fills: 0, notional: 0, accounts: 0, markets: 0, longNotional: 0, shortNotional: 0, marketNotional: 0, backstopNotional: 0, unknownMethodNotional: 0, byMethod: [], topMarkets: [], topAccounts: [], warning: "" };
@@ -37,6 +38,18 @@ async function request<T>(resource: string, params = new URLSearchParams()): Pro
   const body = await response.json();
   if (!response.ok) throw new Error(body.error ?? `Request failed (${response.status}).`);
   return body as T;
+}
+
+async function fetchAll(active: Filters, interval: number | null): Promise<LoadedData> {
+  const params = filterParams(active), rowsParams = filterParams(active);
+  rowsParams.set("limit", "500");
+  if (interval !== null) { rowsParams.set("from_ms", String(interval)); rowsParams.set("to_ms", String(interval + 300_000)); }
+  const [summary, timeline, heatmap, impact, distribution, rows] = await Promise.all([
+    request<Summary>("summary", params), request<Payload<Point[]>>("timeline", params),
+    request<Payload<HeatPoint[]>>("heatmap", params), request<Payload<ImpactPoint[]>>("impact", params),
+    request<{ buckets: Distribution }>("distribution", params), request<Payload<Row[]>>("fills", rowsParams),
+  ]);
+  return { summary, timeline: timeline.data ?? [], heatmap: heatmap.data ?? [], impact: impact.data ?? [], distribution: distribution.buckets ?? [], rows: rows.data ?? [] };
 }
 
 function Timeline({ points, selected, onSelect }: { points: Point[]; selected: number | null; onSelect: (time: number) => void }) {
@@ -87,7 +100,7 @@ function ImpactChart({ points, selected, onSelect }: { points: ImpactPoint[]; se
 }
 
 export function LiquidationExplorer() {
-  const [filters, setFilters] = useState(blank), [markets, setMarkets] = useState<string[]>([]), [summary, setSummary] = useState<Summary>(emptySummary), [timeline, setTimeline] = useState<Point[]>([]), [heatmap, setHeatmap] = useState<HeatPoint[]>([]), [impact, setImpact] = useState<ImpactPoint[]>([]), [distribution, setDistribution] = useState<Distribution>([]), [rows, setRows] = useState<Row[]>([]), [selected, setSelected] = useState<number | null>(null), [loading, setLoading] = useState(false), [error, setError] = useState(""), [ready, setReady] = useState(false);
+  const [filters, setFilters] = useState(blank), [markets, setMarkets] = useState<string[]>([]), [summary, setSummary] = useState<Summary>(emptySummary), [timeline, setTimeline] = useState<Point[]>([]), [heatmap, setHeatmap] = useState<HeatPoint[]>([]), [impact, setImpact] = useState<ImpactPoint[]>([]), [distribution, setDistribution] = useState<Distribution>([]), [rows, setRows] = useState<Row[]>([]), [selected, setSelected] = useState<number | null>(null), [loading, setLoading] = useState(true), [error, setError] = useState(""), [ready, setReady] = useState(false);
 
   const loadRows = useCallback(async (active: Filters, interval: number | null) => {
     const params = filterParams(active);
@@ -98,33 +111,33 @@ export function LiquidationExplorer() {
   }, []);
 
   const loadAll = useCallback(async (active: Filters, interval: number | null) => {
-    setLoading(true); setError(""); setReady(true);
-    const params = filterParams(active), rowsParams = filterParams(active);
-    rowsParams.set("limit", "500");
-    if (interval !== null) { rowsParams.set("from_ms", String(interval)); rowsParams.set("to_ms", String(interval + 300_000)); }
     try {
-      const [s, t, h, i, d, r] = await Promise.all([
-        request<Summary>("summary", params), request<Payload<Point[]>>("timeline", params),
-        request<Payload<HeatPoint[]>>("heatmap", params), request<Payload<ImpactPoint[]>>("impact", params),
-        request<{ buckets: Distribution }>("distribution", params), request<Payload<Row[]>>("fills", rowsParams),
-      ]);
-      setSummary(s); setTimeline(t.data ?? []); setHeatmap(h.data ?? []); setImpact(i.data ?? []); setDistribution(d.buckets ?? []); setRows(r.data ?? []);
+      const data = await fetchAll(active, interval);
+      setSummary(data.summary); setTimeline(data.timeline); setHeatmap(data.heatmap); setImpact(data.impact); setDistribution(data.distribution); setRows(data.rows);
     } catch (e) { setError(e instanceof Error ? e.message : "Unable to load liquidation data."); setSummary(emptySummary); setTimeline([]); setHeatmap([]); setImpact([]); setDistribution([]); setRows([]); }
-    finally { setLoading(false); }
+    finally { setLoading(false); setReady(true); }
   }, []);
 
   useEffect(() => {
-    void loadAll(blank, null);
-    void request<Payload<{ market: string }[]>>("markets", new URLSearchParams({ limit: "500" })).then(result => setMarkets(result.data.map(x => x.market))).catch(() => setMarkets([]));
-  }, [loadAll]);
+    let current = true;
+    void fetchAll(blank, null).then(data => {
+      if (!current) return;
+      setSummary(data.summary); setTimeline(data.timeline); setHeatmap(data.heatmap); setImpact(data.impact); setDistribution(data.distribution); setRows(data.rows); setLoading(false); setReady(true);
+    }).catch(e => {
+      if (!current) return;
+      setError(e instanceof Error ? e.message : "Unable to load liquidation data."); setSummary(emptySummary); setTimeline([]); setHeatmap([]); setImpact([]); setDistribution([]); setRows([]); setLoading(false); setReady(true);
+    });
+    void request<Payload<{ market: string }[]>>("markets", new URLSearchParams({ limit: "500" })).then(result => { if (current) setMarkets(result.data.map(x => x.market)); }).catch(() => { if (current) setMarkets([]); });
+    return () => { current = false; };
+  }, []);
 
   const chooseInterval = useCallback((time: number) => {
     setSelected(time);
     void loadRows(filters, time).catch(e => setError(e instanceof Error ? e.message : "Unable to load selected interval."));
   }, [filters, loadRows]);
 
-  function submit(e: FormEvent<HTMLFormElement>) { e.preventDefault(); setSelected(null); void loadAll(filters, null); }
-  function reset() { setFilters(blank); setSelected(null); void loadAll(blank, null); }
+  function submit(e: FormEvent<HTMLFormElement>) { e.preventDefault(); setLoading(true); setError(""); setSelected(null); void loadAll(filters, null); }
+  function reset() { setFilters(blank); setLoading(true); setError(""); setSelected(null); void loadAll(blank, null); }
 
   const totalLong = summary.longNotional ?? 0, totalShort = summary.shortNotional ?? 0;
   const activeFilterCount = Object.values(filters).filter(Boolean).length;
