@@ -1,0 +1,9 @@
+coin,dex,asset_class,price,size,side,timestamp,trade_id,order_id,tx_hash,address,crossed,is_liquidation,liquidation_method,liquidation_mark_px,realized_pnl,fee,fee_token,start_position,direction
+BTC,hyperliquid,perp,100,1,Buy,2025-10-10 00:00:00.100,100,1,0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,0x0000000000000000000000000000000000000001,true,false,,100,0,0.1,USDC,0,Open Long
+BTC,hyperliquid,perp,100,1,Sell,2025-10-10 00:00:00.100,100,2,0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,0x0000000000000000000000000000000000000002,false,false,,100,0,0.1,USDC,0,Open Short
+BTC,hyperliquid,perp,101,0.5,Buy,2025-10-10 00:00:00.100,101,3,0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,0x0000000000000000000000000000000000000001,true,false,,101,0,0.05,USDC,0,Open Long
+BTC,hyperliquid,perp,99,0.25,Sell,2025-10-10 00:00:02.100,102,4,tx-gap,0x0000000000000000000000000000000000000001,true,false,,99,0,0.02,USDC,1,Close Long
+SOL,hyperliquid,perp,50,0.1,Buy,2025-10-10 00:00:05.000,103,5,tx-sol,0x0000000000000000000000000000000000000003,true,false,,50,0,0.01,USDC,0,Open Long
+BTC,hyperliquid,perp,98,1,Sell,2025-10-10 00:00:10.500,200,6,tx-liq-market,0x0000000000000000000000000000000000000001,true,true,market,98,-2,0,USDC,1,Liquidated Long
+BTC,hyperliquid,perp,97,2,Sell,2025-10-10 00:00:11.500,201,7,tx-liq-backstop,0x0000000000000000000000000000000000000002,true,true,backstop,97,-4,0,USDC,2,Liquidated Short
+BTC,hyperliquid,perp,96,0.1,Buy,2025-10-10 00:01:01.250,104,8,tx-tail,0x0000000000000000000000000000000000000001,true,false,,96,0,0.01,USDC,0,Open Long
