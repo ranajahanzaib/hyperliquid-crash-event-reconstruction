@@ -253,6 +253,162 @@ pub async fn liquidation_markets(State(s): State<App>, Query(f): Query<LiqFilter
     }
 }
 
+pub async fn liquidation_summary(State(s): State<App>, Query(f): Query<LiqFilter>) -> Response {
+    let (wh, params) = match f.clause() {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let _permit = s.permits.acquire().await.unwrap();
+    let result = (|| -> duckdb::Result<Value> {
+        let c = connect(&s)?;
+        let summary = run(
+            &c,
+            &format!(
+                "SELECT count(*),sum(abs(price*size)),count(DISTINCT address),count(DISTINCT coin),\
+                 sum(CASE WHEN regexp_matches(direction,'Long$') THEN abs(price*size) ELSE 0 END),\
+                 sum(CASE WHEN regexp_matches(direction,'Short$') THEN abs(price*size) ELSE 0 END),\
+                 sum(CASE WHEN liquidation_method='market' THEN abs(price*size) ELSE 0 END),\
+                 sum(CASE WHEN liquidation_method='backstop' THEN abs(price*size) ELSE 0 END),\
+                 sum(CASE WHEN liquidation_method IS NULL OR liquidation_method NOT IN ('market','backstop') THEN abs(price*size) ELSE 0 END)\
+                 FROM liquidation_fills WHERE {wh}"
+            ),
+            params.clone(),
+            |r| Ok(json!({
+                "fills": r.get::<_, i64>(0)?, "notional": r.get::<_, Option<f64>>(1)?,
+                "accounts": r.get::<_, i64>(2)?, "markets": r.get::<_, i64>(3)?,
+                "longNotional": r.get::<_, Option<f64>>(4)?, "shortNotional": r.get::<_, Option<f64>>(5)?,
+                "marketNotional": r.get::<_, Option<f64>>(6)?, "backstopNotional": r.get::<_, Option<f64>>(7)?,
+                "unknownMethodNotional": r.get::<_, Option<f64>>(8)?
+            })),
+        )?.into_iter().next().unwrap_or(Value::Null);
+        let by_method = run(
+            &c,
+            &format!(
+                "SELECT coalesce(liquidation_method,'unknown'),count(*),sum(abs(price*size)) FROM liquidation_fills WHERE {wh} GROUP BY 1 ORDER BY 3 DESC"
+            ),
+            params.clone(),
+            |r| {
+                Ok(
+                    json!({"method": r.get::<_, String>(0)?, "fills": r.get::<_, i64>(1)?, "notional": r.get::<_, f64>(2)?}),
+                )
+            },
+        )?;
+        let top_markets = run(
+            &c,
+            &format!(
+                "SELECT coin,count(*),sum(abs(price*size)) FROM liquidation_fills WHERE {wh} GROUP BY coin ORDER BY 3 DESC LIMIT 10"
+            ),
+            params.clone(),
+            |r| {
+                Ok(
+                    json!({"market": r.get::<_, String>(0)?, "fills": r.get::<_, i64>(1)?, "notional": r.get::<_, f64>(2)?}),
+                )
+            },
+        )?;
+        let top_accounts = run(
+            &c,
+            &format!(
+                "SELECT address,count(*),sum(abs(price*size)) FROM liquidation_fills WHERE {wh} GROUP BY address ORDER BY 3 DESC LIMIT 10"
+            ),
+            params,
+            |r| {
+                Ok(
+                    json!({"address": r.get::<_, String>(0)?, "fills": r.get::<_, i64>(1)?, "notional": r.get::<_, f64>(2)?}),
+                )
+            },
+        )?;
+        let mut result = summary;
+        result["byMethod"] = json!(by_method);
+        result["topMarkets"] = json!(top_markets);
+        result["topAccounts"] = json!(top_accounts);
+        result["units"] = json!({"notional": "USDC price × size proxy"});
+        result["sideSemantics"] =
+            json!("Position direction suffix (Long/Short); unknown values remain unclassified.");
+        result["warning"] = json!(
+            "Fill counts are not unique liquidation events; concentration is descriptive and does not imply causation."
+        );
+        Ok(result)
+    })();
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => data_error(e).into_response(),
+    }
+}
+
+pub async fn liquidation_heatmap(State(s): State<App>, Query(f): Query<LiqFilter>) -> Response {
+    let (wh, params) = match f.clause() {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let _permit = s.permits.acquire().await.unwrap();
+    let sql = format!(
+        "WITH top_markets AS (\
+           SELECT coin,sum(abs(price*size)) AS n FROM liquidation_fills WHERE {wh} GROUP BY coin ORDER BY n DESC LIMIT 20\
+         ), buckets AS (\
+           SELECT epoch_ms(timestamp)-epoch_ms(timestamp)%{BUCKET_MS} AS timestamp_ms,coin,\
+                  sum(abs(price*size)) AS notional,count(*) AS fills\
+           FROM liquidation_fills WHERE {wh} AND coin IN (SELECT coin FROM top_markets)\
+           GROUP BY 1,2\
+         ) SELECT timestamp_ms,coin,notional,fills FROM buckets ORDER BY timestamp_ms,coin"
+    );
+    let result = (|| -> duckdb::Result<Vec<Value>> {
+        let c = connect(&s)?;
+        run(&c, &sql, [params.clone(), params].concat(), |r| {
+            Ok(json!({
+                "timestampMs": r.get::<_, i64>(0)?, "market": r.get::<_, String>(1)?,
+                "notional": r.get::<_, f64>(2)?, "fills": r.get::<_, i64>(3)?
+            }))
+        })
+    })();
+    match result {
+        Ok(data) => Json(json!({"interval": "5m", "data": data, "marketLimit": 20,
+            "warning": "Heatmap shows the 20 highest-notional markets within the filtered selection; empty intervals are omitted."})).into_response(),
+        Err(e) => data_error(e).into_response(),
+    }
+}
+
+pub async fn liquidation_impact(State(s): State<App>, Query(f): Query<LiqFilter>) -> Response {
+    let (wh, params) = match f.clause() {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let _permit = s.permits.acquire().await.unwrap();
+    let sql = format!(
+        "WITH selected AS (\
+           SELECT epoch_ms(timestamp)-epoch_ms(timestamp)%{BUCKET_MS} AS bucket,coin,abs(price*size) AS n\
+           FROM liquidation_fills WHERE {wh}\
+         ), market_totals AS (SELECT coin,sum(n) AS n FROM selected GROUP BY coin ORDER BY n DESC LIMIT 20),\
+         liq AS (SELECT bucket,coin,sum(n) AS notional,count(*) AS fills FROM selected\
+           WHERE coin IN (SELECT coin FROM market_totals) GROUP BY 1,2),\
+         prices AS (SELECT epoch_ms(e.timestamp)-epoch_ms(e.timestamp)%{BUCKET_MS} AS bucket,e.coin,\
+           first(e.price ORDER BY e.timestamp,e.trade_id) AS open,\
+           last(e.price ORDER BY e.timestamp,e.trade_id) AS close\
+           FROM market_executions e JOIN (SELECT DISTINCT bucket,coin FROM liq) b\
+           ON e.coin=b.coin AND epoch_ms(e.timestamp)-epoch_ms(e.timestamp)%{BUCKET_MS}=b.bucket\
+           GROUP BY 1,2)\
+         SELECT liq.bucket,liq.coin,liq.notional,liq.fills,prices.open,prices.close\
+         FROM liq LEFT JOIN prices USING(bucket,coin) ORDER BY liq.bucket,liq.coin"
+    );
+    let result = (|| -> duckdb::Result<Vec<Value>> {
+        let c = connect(&s)?;
+        run(&c, &sql, params, |r| {
+            let open = r.get::<_, Option<f64>>(4)?;
+            let close = r.get::<_, Option<f64>>(5)?;
+            Ok(json!({
+                "timestampMs": r.get::<_, i64>(0)?, "market": r.get::<_, String>(1)?,
+                "notional": r.get::<_, f64>(2)?, "fills": r.get::<_, i64>(3)?,
+                "open": open, "close": close,
+                "priceChangePct": open.zip(close).filter(|(a, _)| *a != 0.0).map(|(a, b)| (b / a - 1.0) * 100.0)
+            }))
+        })
+    })();
+    match result {
+        Ok(data) => Json(json!({"interval": "5m", "data": data,
+            "warning": "Price change uses first and last observed market execution in each bucket. It is descriptive and does not imply liquidation caused the move."})).into_response(),
+        Err(e) => data_error(e).into_response(),
+    }
+}
+
 pub async fn liquidation_distribution(
     State(s): State<App>,
     Query(f): Query<LiqFilter>,

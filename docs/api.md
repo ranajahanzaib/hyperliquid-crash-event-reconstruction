@@ -12,8 +12,12 @@ The Axum service listens on port 8080 by default. All routes are under `/api/v1`
 | `GET /api/v1/liquidations?limit=100`          | Largest canonical liquidation fills, capped to 500                                                             |
 | `GET /api/v1/liquidations/summary`            | Event totals, long/short position-side notional, method breakdown, and top market/account concentration        |
 | `GET /api/v1/liquidations/timeline`           | Sparse five-minute UTC liquidation buckets with long/short notional, fill counts, and cumulative notional      |
+| `GET /api/v1/liquidations/heatmap`             | Five-minute notional by market for the 20 highest-notional markets in the selected records                    |
+| `GET /api/v1/liquidations/impact`              | Five-minute liquidation notional and observed execution price change for the same market buckets              |
 | `GET /api/v1/data/quality`                    | Runtime source and validation counts                                                                           |
 
 Analytical routes return `503` with an explanation until local DuckDB tables exist. Invalid account prefixes return `400`. Account-side turnover includes both counterparties to market executions and is not unique market volume. `CRASH_DATA_DIR` selects the directory containing `processed/crash.duckdb`. The API is read-only and limits concurrent analytical requests.
+
+Liquidation list, summary, timeline, distribution, market-breakdown, heatmap, and impact routes accept shared filters: `market`, inclusive UTC `from_ms`, exclusive UTC `to_ms`, `side=long|short|unknown`, `method=market|backstop|unknown`, `min_notional`, `max_notional`, and a full `account` address. The list route also accepts `limit` (maximum 500). The summary and charts reflect the filtered selection. Impact price change is the first-to-last market execution return within each observed five-minute bucket; it is descriptive and does not infer causality.
 
 Position-side liquidation totals use the dataset's `direction` suffix. Unknown sides remain unclassified. Market and account concentration are descriptive of observed fill notional; the API does not infer event causality or group fills into unique liquidation events. The five-minute timeline omits empty intervals rather than interpolating them.
