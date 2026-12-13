@@ -1,0 +1,554 @@
+//! Filterable liquidation endpoints and per-account investigation endpoints.
+//!
+//! All SQL is parameterized; user input is never interpolated into statements.
+
+use crate::{App, connect, data_error};
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use duckdb::{Connection, Row, params_from_iter, types::Value as Db};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+const BUCKET_MS: i64 = 300_000;
+const MAX_LIMIT: usize = 500;
+const MAX_OFFSET: usize = 100_000;
+
+fn bad(msg: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+}
+
+fn clamp_limit(limit: Option<usize>, default: usize) -> usize {
+    limit.unwrap_or(default).clamp(1, MAX_LIMIT)
+}
+
+fn run(
+    c: &Connection,
+    sql: &str,
+    params: Vec<Db>,
+    mut f: impl FnMut(&Row) -> duckdb::Result<Value>,
+) -> duckdb::Result<Vec<Value>> {
+    let mut q = c.prepare(sql)?;
+    let mut rows = q.query(params_from_iter(params))?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(f(r)?);
+    }
+    Ok(out)
+}
+
+fn valid_address(address: &str) -> bool {
+    address.len() == 42
+        && address.starts_with("0x")
+        && address[2..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Shared filters for liquidation queries. Time bounds are epoch milliseconds
+/// (UTC); `from_ms` is inclusive and `to_ms` is exclusive.
+#[derive(Deserialize, Default)]
+pub struct LiqFilter {
+    market: Option<String>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    side: Option<String>,
+    method: Option<String>,
+    min_notional: Option<f64>,
+    max_notional: Option<f64>,
+    account: Option<String>,
+    limit: Option<usize>,
+}
+
+impl LiqFilter {
+    fn clause(&self) -> Result<(String, Vec<Db>), Response> {
+        let mut sql = vec!["TRUE".to_string()];
+        let mut p = Vec::new();
+        if let Some(m) = &self.market {
+            let m = m.trim();
+            if m.is_empty()
+                || m.len() > 64
+                || !m
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ":-_/@.".contains(c))
+            {
+                return Err(bad("market contains unsupported characters"));
+            }
+            sql.push("coin = ?".into());
+            p.push(Db::Text(m.to_string()));
+        }
+        if let (Some(a), Some(b)) = (self.from_ms, self.to_ms)
+            && a >= b
+        {
+            return Err(bad("from_ms must be earlier than to_ms"));
+        }
+        if let Some(a) = self.from_ms {
+            sql.push("epoch_ms(timestamp) >= ?".into());
+            p.push(Db::BigInt(a));
+        }
+        if let Some(b) = self.to_ms {
+            sql.push("epoch_ms(timestamp) < ?".into());
+            p.push(Db::BigInt(b));
+        }
+        if let Some(side) = &self.side {
+            sql.push(
+                match side.to_ascii_lowercase().as_str() {
+                    "long" => "regexp_matches(direction,'Long$')",
+                    "short" => "regexp_matches(direction,'Short$')",
+                    "unknown" => "NOT regexp_matches(direction,'(Long|Short)$')",
+                    _ => return Err(bad("side must be long, short, or unknown")),
+                }
+                .into(),
+            );
+        }
+        if let Some(method) = &self.method {
+            sql.push(
+                match method.to_ascii_lowercase().as_str() {
+                    "market" => "liquidation_method = 'market'",
+                    "backstop" => "liquidation_method = 'backstop'",
+                    "unknown" => {
+                        "(liquidation_method IS NULL OR liquidation_method NOT IN ('market','backstop'))"
+                    }
+                    _ => return Err(bad("method must be market, backstop, or unknown")),
+                }
+                .into(),
+            );
+        }
+        for (bound, op) in [(self.min_notional, ">="), (self.max_notional, "<=")] {
+            if let Some(v) = bound {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(bad("notional bounds must be finite and non-negative"));
+                }
+                sql.push(format!("abs(price*size) {op} ?"));
+                p.push(Db::Double(v));
+            }
+        }
+        if let (Some(a), Some(b)) = (self.min_notional, self.max_notional)
+            && a > b
+        {
+            return Err(bad("min_notional must not exceed max_notional"));
+        }
+        if let Some(a) = &self.account {
+            let a = a.trim().to_ascii_lowercase();
+            if !valid_address(&a) {
+                return Err(bad("account must be a 0x-prefixed 42-character address"));
+            }
+            sql.push("lower(address) = ?".into());
+            p.push(Db::Text(a));
+        }
+        Ok((sql.join(" AND "), p))
+    }
+}
+
+pub async fn liquidations(State(s): State<App>, Query(f): Query<LiqFilter>) -> Response {
+    let (wh, mut params) = match f.clause() {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let limit = clamp_limit(f.limit, 100);
+    params.push(Db::BigInt(limit as i64));
+    let _permit = s.permits.acquire().await.unwrap();
+    let sql = format!(
+        "SELECT timestamp::VARCHAR,coin,address,direction,liquidation_method,price,size,realized_pnl,trade_id \
+         FROM liquidation_fills WHERE {wh} ORDER BY abs(price*size) DESC, trade_id LIMIT ?"
+    );
+    let result = (|| -> duckdb::Result<Vec<Value>> {
+        let c = connect(&s)?;
+        run(&c, &sql, params, |r| {
+            let price: f64 = r.get(5)?;
+            let size: f64 = r.get(6)?;
+            Ok(json!({
+                "timestamp": r.get::<_, String>(0)?, "market": r.get::<_, String>(1)?,
+                "account": r.get::<_, String>(2)?, "direction": r.get::<_, String>(3)?,
+                "method": r.get::<_, Option<String>>(4)?, "price": price, "size": size,
+                "notional": (price * size).abs(), "realizedPnl": r.get::<_, Option<f64>>(7)?,
+                "tradeId": r.get::<_, u64>(8)?.to_string()
+            }))
+        })
+    })();
+    match result {
+        Ok(v) => Json(json!({
+            "data": v, "count": v.len(),
+            "units": {"notional": "USDC proxy per fill"},
+            "warning": "Rows are liquidation fills, not unique liquidation events."
+        }))
+        .into_response(),
+        Err(e) => data_error(e).into_response(),
+    }
+}
+
+pub async fn liquidation_timeline(State(s): State<App>, Query(f): Query<LiqFilter>) -> Response {
+    let (wh, params) = match f.clause() {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let _permit = s.permits.acquire().await.unwrap();
+    let sql = format!(
+        "SELECT epoch_ms(timestamp)-epoch_ms(timestamp)%{BUCKET_MS} AS bucket,\
+         sum(abs(price*size)),\
+         sum(CASE WHEN regexp_matches(direction,'Long$') THEN abs(price*size) ELSE 0 END),\
+         sum(CASE WHEN regexp_matches(direction,'Short$') THEN abs(price*size) ELSE 0 END),count(*) \
+         FROM liquidation_fills WHERE {wh} GROUP BY 1 ORDER BY 1"
+    );
+    let result = (|| -> duckdb::Result<Vec<Value>> {
+        let c = connect(&s)?;
+        let mut cumulative = 0.0;
+        run(&c, &sql, params, |r| {
+            let notional = r.get::<_, f64>(1)?;
+            cumulative += notional;
+            Ok(json!({
+                "timestampMs": r.get::<_, i64>(0)?, "notional": notional,
+                "longNotional": r.get::<_, f64>(2)?, "shortNotional": r.get::<_, f64>(3)?,
+                "fills": r.get::<_, i64>(4)?, "cumulativeNotional": cumulative
+            }))
+        })
+    })();
+    match result {
+        Ok(v) => Json(json!({
+            "interval": "5m", "data": v,
+            "units": {"notional": "USDC price × size proxy"},
+            "warning": "Empty intervals are omitted; cumulative values include observed fills through each bucket."
+        }))
+        .into_response(),
+        Err(e) => data_error(e).into_response(),
+    }
+}
+
+pub async fn liquidation_markets(State(s): State<App>, Query(f): Query<LiqFilter>) -> Response {
+    let (wh, mut params) = match f.clause() {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let limit = clamp_limit(f.limit, 50);
+    params.push(Db::BigInt(limit as i64));
+    let _permit = s.permits.acquire().await.unwrap();
+    let sql = format!(
+        "SELECT coin,count(*),sum(n),\
+         sum(CASE WHEN regexp_matches(direction,'Long$') THEN n ELSE 0 END),\
+         sum(CASE WHEN regexp_matches(direction,'Short$') THEN n ELSE 0 END),\
+         count(DISTINCT address),sum(n)/sum(sum(n)) OVER () \
+         FROM (SELECT coin,address,direction,abs(price*size) n FROM liquidation_fills WHERE {wh}) \
+         GROUP BY coin ORDER BY 3 DESC, coin LIMIT ?"
+    );
+    let result = (|| -> duckdb::Result<Vec<Value>> {
+        let c = connect(&s)?;
+        run(&c, &sql, params, |r| {
+            Ok(json!({
+                "market": r.get::<_, String>(0)?, "fills": r.get::<_, i64>(1)?,
+                "notional": r.get::<_, f64>(2)?, "longNotional": r.get::<_, f64>(3)?,
+                "shortNotional": r.get::<_, f64>(4)?, "accounts": r.get::<_, i64>(5)?,
+                "shareOfFilteredNotional": r.get::<_, f64>(6)?
+            }))
+        })
+    })();
+    match result {
+        Ok(v) => Json(json!({
+            "data": v, "count": v.len(),
+            "units": {"notional": "USDC price × size proxy"},
+            "warning": "Fill counts are not unique liquidation events; shares are relative to the filtered selection, not all markets."
+        }))
+        .into_response(),
+        Err(e) => data_error(e).into_response(),
+    }
+}
+
+pub async fn liquidation_distribution(
+    State(s): State<App>,
+    Query(f): Query<LiqFilter>,
+) -> Response {
+    let (wh, params) = match f.clause() {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let _permit = s.permits.acquire().await.unwrap();
+    let bucket_sql = format!(
+        "SELECT CASE WHEN n<100 THEN 0 WHEN n<1000 THEN 1 WHEN n<10000 THEN 2 \
+         WHEN n<100000 THEN 3 WHEN n<1000000 THEN 4 ELSE 5 END b,count(*),sum(n) \
+         FROM (SELECT abs(price*size) n FROM liquidation_fills WHERE {wh}) GROUP BY 1 ORDER BY 1"
+    );
+    let summary_sql = format!(
+        "SELECT count(*),sum(n),max(n),quantile_cont(n,0.5),quantile_cont(n,0.9),quantile_cont(n,0.99) \
+         FROM (SELECT abs(price*size) n FROM liquidation_fills WHERE {wh})"
+    );
+    let result = (|| -> duckdb::Result<Value> {
+        let c = connect(&s)?;
+        let found = run(&c, &bucket_sql, params.clone(), |r| {
+            Ok(json!([
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, f64>(2)?
+            ]))
+        })?;
+        let summary = run(&c, &summary_sql, params, |r| {
+            Ok(json!({
+                "fills": r.get::<_, i64>(0)?, "notional": r.get::<_, Option<f64>>(1)?,
+                "largest": r.get::<_, Option<f64>>(2)?,
+                "percentiles": {
+                    "p50": r.get::<_, Option<f64>>(3)?, "p90": r.get::<_, Option<f64>>(4)?,
+                    "p99": r.get::<_, Option<f64>>(5)?
+                }
+            }))
+        })?;
+        let summary = summary.into_iter().next().unwrap_or(Value::Null);
+        let total_fills = summary["fills"].as_i64().unwrap_or(0) as f64;
+        let total_notional = summary["notional"].as_f64().unwrap_or(0.0);
+        let labels = [
+            "Below $100",
+            "$100–$1,000",
+            "$1,000–$10,000",
+            "$10,000–$100,000",
+            "$100,000–$1 million",
+            "$1 million and above",
+        ];
+        let buckets: Vec<Value> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let (fills, notional) = found
+                    .iter()
+                    .find(|b| b[0].as_i64() == Some(i as i64))
+                    .map(|b| (b[1].as_i64().unwrap_or(0), b[2].as_f64().unwrap_or(0.0)))
+                    .unwrap_or((0, 0.0));
+                json!({
+                    "bucket": label, "fills": fills, "notional": notional,
+                    "fillShare": if total_fills > 0.0 { fills as f64 / total_fills } else { 0.0 },
+                    "notionalShare": if total_notional > 0.0 { notional / total_notional } else { 0.0 }
+                })
+            })
+            .collect();
+        Ok(json!({"summary": summary, "buckets": buckets}))
+    })();
+    match result {
+        Ok(mut v) => {
+            v["units"] = json!({"notional": "USDC price × size proxy per fill"});
+            v["warning"] = json!(
+                "Distribution is over liquidation fills, not unique liquidation events. Percentiles of the whole selection are retrospective measures."
+            );
+            Json(v).into_response()
+        }
+        Err(e) => data_error(e).into_response(),
+    }
+}
+
+fn parse_address(address: &str) -> Result<String, Response> {
+    let a = address.trim().to_ascii_lowercase();
+    if valid_address(&a) {
+        Ok(a)
+    } else {
+        Err(bad("address must be a 0x-prefixed 42-character address"))
+    }
+}
+
+const ACCOUNT_WARNING: &str = "Account-side turnover includes both sides of market executions and is not unique market volume. \
+Realized PnL and fees are totals of observed source rows, not complete profitability. Addresses are pseudonymous; no identity or intent is inferred.";
+
+pub async fn account_detail(State(s): State<App>, Path(address): Path<String>) -> Response {
+    let address = match parse_address(&address) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let _permit = s.permits.acquire().await.unwrap();
+    let result = (|| -> duckdb::Result<Option<Value>> {
+        let c = connect(&s)?;
+        let (fills, liq_fills) = futures_free(&c, &address)?;
+        if fills == 0 && liq_fills == 0 {
+            return Ok(None);
+        }
+        let a = &address;
+        let activity = run(
+            &c,
+            "SELECT count(*),count(DISTINCT coin),min(timestamp)::VARCHAR,max(timestamp)::VARCHAR,\
+             sum(abs(price*size)),sum(coalesce(realized_pnl,0)),sum(abs(coalesce(fee,0))),\
+             max(abs(price*size)),count(*) FILTER (WHERE direction LIKE 'Open%'),\
+             count(*) FILTER (WHERE direction LIKE 'Close%') \
+             FROM account_fills WHERE lower(address)=?",
+            vec![Db::Text(a.clone())],
+            |r| {
+                Ok(json!({
+                    "fillRows": r.get::<_, i64>(0)?, "markets": r.get::<_, i64>(1)?,
+                    "firstObserved": r.get::<_, Option<String>>(2)?,
+                    "lastObserved": r.get::<_, Option<String>>(3)?,
+                    "accountSideTurnover": r.get::<_, Option<f64>>(4)?,
+                    "realizedPnl": r.get::<_, Option<f64>>(5)?, "fees": r.get::<_, Option<f64>>(6)?,
+                    "largestFillNotional": r.get::<_, Option<f64>>(7)?,
+                    "openingFillRows": r.get::<_, i64>(9 - 1)?,
+                    "closingFillRows": r.get::<_, i64>(9)?
+                }))
+            },
+        )?;
+        let liq = run(
+            &c,
+            "SELECT count(*),sum(abs(price*size)),max(abs(price*size)) FROM liquidation_fills WHERE lower(address)=?",
+            vec![Db::Text(a.clone())],
+            |r| {
+                Ok(json!({
+                    "fills": r.get::<_, i64>(0)?, "notional": r.get::<_, Option<f64>>(1)?,
+                    "largestFillNotional": r.get::<_, Option<f64>>(2)?
+                }))
+            },
+        )?;
+        Ok(Some(json!({
+            "address": address, "activity": activity.first(), "liquidations": liq.first()
+        })))
+    })();
+    match result {
+        Ok(Some(mut v)) => {
+            v["units"] = json!({"notional": "USDC price × size proxy"});
+            v["warning"] = json!(ACCOUNT_WARNING);
+            Json(v).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no observed records for this address in the event window"})),
+        )
+            .into_response(),
+        Err(e) => data_error(e).into_response(),
+    }
+}
+
+fn futures_free(c: &Connection, address: &str) -> duckdb::Result<(i64, i64)> {
+    let mut q = c.prepare(
+        "SELECT (SELECT count(*) FROM account_fills WHERE lower(address)=?),\
+         (SELECT count(*) FROM liquidation_fills WHERE lower(address)=?)",
+    )?;
+    let mut rows = q.query([address, address])?;
+    let r = rows.next()?.unwrap();
+    Ok((r.get(0)?, r.get(1)?))
+}
+
+#[derive(Deserialize, Default)]
+pub struct ActivityQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+pub async fn account_activity(
+    State(s): State<App>,
+    Path(address): Path<String>,
+    Query(p): Query<ActivityQuery>,
+) -> Response {
+    let address = match parse_address(&address) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let limit = clamp_limit(p.limit, 100);
+    let offset = p.offset.unwrap_or(0);
+    if offset > MAX_OFFSET {
+        return bad("offset exceeds the supported maximum");
+    }
+    let _permit = s.permits.acquire().await.unwrap();
+    let result = (|| -> duckdb::Result<Option<Value>> {
+        let c = connect(&s)?;
+        let (fills, liq_fills) = futures_free(&c, &address)?;
+        if fills == 0 && liq_fills == 0 {
+            return Ok(None);
+        }
+        let a = || vec![Db::Text(address.clone())];
+        let markets = run(
+            &c,
+            "SELECT coin,count(*),sum(abs(price*size)),sum(coalesce(realized_pnl,0)),sum(abs(coalesce(fee,0))) \
+             FROM account_fills WHERE lower(address)=? GROUP BY coin ORDER BY 3 DESC, coin",
+            a(),
+            |r| {
+                Ok(json!({
+                    "market": r.get::<_, String>(0)?, "fillRows": r.get::<_, i64>(1)?,
+                    "accountSideTurnover": r.get::<_, f64>(2)?, "realizedPnl": r.get::<_, f64>(3)?,
+                    "fees": r.get::<_, f64>(4)?
+                }))
+            },
+        )?;
+        let directions = run(
+            &c,
+            "SELECT direction,count(*),sum(abs(price*size)) FROM account_fills \
+             WHERE lower(address)=? GROUP BY 1 ORDER BY 2 DESC, 1",
+            a(),
+            |r| {
+                Ok(json!({
+                    "direction": r.get::<_, Option<String>>(0)?, "fillRows": r.get::<_, i64>(1)?,
+                    "accountSideTurnover": r.get::<_, f64>(2)?
+                }))
+            },
+        )?;
+        let mut cumulative = 0.0;
+        let timeline = run(
+            &c,
+            &format!(
+                "SELECT epoch_ms(timestamp)-epoch_ms(timestamp)%{BUCKET_MS},count(*),\
+                 sum(abs(price*size)),sum(coalesce(realized_pnl,0)) \
+                 FROM account_fills WHERE lower(address)=? GROUP BY 1 ORDER BY 1"
+            ),
+            a(),
+            |r| {
+                let pnl = r.get::<_, f64>(3)?;
+                cumulative += pnl;
+                Ok(json!({
+                    "timestampMs": r.get::<_, i64>(0)?, "fillRows": r.get::<_, i64>(1)?,
+                    "accountSideTurnover": r.get::<_, f64>(2)?, "realizedPnl": pnl,
+                    "cumulativeRealizedPnl": cumulative
+                }))
+            },
+        )?;
+        let mut params = a();
+        params.push(Db::BigInt(limit as i64 + 1));
+        params.push(Db::BigInt(offset as i64));
+        let mut history = run(
+            &c,
+            "SELECT timestamp::VARCHAR,coin,side,direction,price,size,realized_pnl,fee,crossed,trade_id \
+             FROM account_fills WHERE lower(address)=? ORDER BY timestamp DESC, trade_id DESC LIMIT ? OFFSET ?",
+            params,
+            |r| {
+                let price: f64 = r.get(4)?;
+                let size: f64 = r.get(5)?;
+                Ok(json!({
+                    "timestamp": r.get::<_, String>(0)?, "market": r.get::<_, String>(1)?,
+                    "side": r.get::<_, Option<String>>(2)?, "direction": r.get::<_, Option<String>>(3)?,
+                    "price": price, "size": size, "notional": (price * size).abs(),
+                    "realizedPnl": r.get::<_, Option<f64>>(6)?, "fee": r.get::<_, Option<f64>>(7)?,
+                    "crossed": r.get::<_, Option<bool>>(8)?,
+                    "tradeId": r.get::<_, u64>(9)?.to_string()
+                }))
+            },
+        )?;
+        let has_more = history.len() > limit;
+        history.truncate(limit);
+        let mut lparams = a();
+        lparams.push(Db::BigInt(limit as i64));
+        let liquidations = run(
+            &c,
+            "SELECT timestamp::VARCHAR,coin,direction,liquidation_method,price,size,realized_pnl,trade_id \
+             FROM liquidation_fills WHERE lower(address)=? ORDER BY timestamp DESC, trade_id DESC LIMIT ?",
+            lparams,
+            |r| {
+                let price: f64 = r.get(4)?;
+                let size: f64 = r.get(5)?;
+                Ok(json!({
+                    "timestamp": r.get::<_, String>(0)?, "market": r.get::<_, String>(1)?,
+                    "direction": r.get::<_, String>(2)?,
+                    "method": r.get::<_, Option<String>>(3)?, "price": price, "size": size,
+                    "notional": (price * size).abs(), "realizedPnl": r.get::<_, Option<f64>>(6)?,
+                    "tradeId": r.get::<_, u64>(7)?.to_string()
+                }))
+            },
+        )?;
+        Ok(Some(json!({
+            "address": address, "marketBreakdown": markets, "directionBreakdown": directions,
+            "realizedPnlTimeline": {"interval": "5m", "data": timeline},
+            "executionHistory": {"data": history, "limit": limit, "offset": offset, "hasMore": has_more},
+            "liquidationHistory": liquidations
+        })))
+    })();
+    match result {
+        Ok(Some(mut v)) => {
+            v["units"] = json!({"notional": "USDC price × size proxy", "realizedPnl": "USDC as reported by source rows"});
+            v["warning"] = json!(ACCOUNT_WARNING);
+            Json(v).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no observed records for this address in the event window"})),
+        )
+            .into_response(),
+        Err(e) => data_error(e).into_response(),
+    }
+}
