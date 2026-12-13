@@ -626,6 +626,65 @@ pub async fn account_activity(
                 }))
             },
         )?;
+        let size_bins = run(
+            &c,
+            "SELECT CASE WHEN n<100 THEN 0 WHEN n<1000 THEN 1 WHEN n<10000 THEN 2 \
+             WHEN n<100000 THEN 3 WHEN n<1000000 THEN 4 ELSE 5 END bucket,count(*),sum(n) \
+             FROM (SELECT abs(price*size) n FROM account_fills WHERE lower(address)=?) GROUP BY 1 ORDER BY 1",
+            a(),
+            |r| {
+                Ok(json!([
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, f64>(2)?
+                ]))
+            },
+        )?;
+        let size_summary = run(
+            &c,
+            "SELECT count(*),sum(n),max(n),quantile_cont(n,0.5),quantile_cont(n,0.9),quantile_cont(n,0.99) \
+             FROM (SELECT abs(price*size) n FROM account_fills WHERE lower(address)=?)",
+            a(),
+            |r| Ok(json!({
+                "fillRows": r.get::<_, i64>(0)?, "notional": r.get::<_, Option<f64>>(1)?,
+                "largest": r.get::<_, Option<f64>>(2)?,
+                "percentiles": {"p50": r.get::<_, Option<f64>>(3)?, "p90": r.get::<_, Option<f64>>(4)?, "p99": r.get::<_, Option<f64>>(5)?}
+            })),
+        )?.into_iter().next().unwrap_or(Value::Null);
+        let total_size_rows = size_summary["fillRows"].as_i64().unwrap_or(0) as f64;
+        let total_size_notional = size_summary["notional"].as_f64().unwrap_or(0.0);
+        let size_labels = [
+            "Below $100",
+            "$100–$1,000",
+            "$1,000–$10,000",
+            "$10,000–$100,000",
+            "$100,000–$1 million",
+            "$1 million and above",
+        ];
+        let size_buckets: Vec<Value> = size_labels.iter().enumerate().map(|(i, label)| {
+            let (fills, notional) = size_bins.iter().find(|b| b[0].as_i64() == Some(i as i64))
+                .map(|b| (b[1].as_i64().unwrap_or(0), b[2].as_f64().unwrap_or(0.0)))
+                .unwrap_or((0, 0.0));
+            json!({"bucket": label, "fillRows": fills, "notional": notional,
+                "fillShare": if total_size_rows > 0.0 { fills as f64 / total_size_rows } else { 0.0 },
+                "notionalShare": if total_size_notional > 0.0 { notional / total_size_notional } else { 0.0 }})
+        }).collect();
+        let trade_size_distribution = json!({"summary": size_summary, "buckets": size_buckets,
+            "warning": "Distribution counts source account-fill rows, including both sides of ordinary executions; it is not a unique trade distribution."});
+        let position_direction_transitions = run(
+            &c,
+            "WITH ordered AS (SELECT timestamp,trade_id,direction,lag(direction) OVER (ORDER BY timestamp,trade_id) previous_direction,\
+             row_number() OVER (ORDER BY timestamp,trade_id) sequence FROM account_fills WHERE lower(address)=?)\
+             SELECT timestamp::VARCHAR,previous_direction,direction FROM ordered\
+             WHERE sequence>1 AND previous_direction IS DISTINCT FROM direction ORDER BY timestamp,trade_id LIMIT 500",
+            a(),
+            |r| {
+                Ok(json!({
+                    "timestamp": r.get::<_, String>(0)?, "fromDirection": r.get::<_, Option<String>>(1)?,
+                    "toDirection": r.get::<_, Option<String>>(2)?
+                }))
+            },
+        )?;
         let mut cumulative = 0.0;
         let timeline = run(
             &c,
@@ -689,6 +748,8 @@ pub async fn account_activity(
         )?;
         Ok(Some(json!({
             "address": address, "marketBreakdown": markets, "directionBreakdown": directions,
+            "tradeSizeDistribution": trade_size_distribution,
+            "positionDirectionTransitions": position_direction_transitions,
             "realizedPnlTimeline": {"interval": "5m", "data": timeline},
             "executionHistory": {"data": history, "limit": limit, "offset": offset, "hasMore": has_more},
             "liquidationHistory": liquidations
