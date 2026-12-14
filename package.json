@@ -13,6 +13,7 @@
     "dev": "pnpm --filter web dev",
     "build": "pnpm --filter web build",
     "lint": "pnpm --filter web lint",
+    "test": "pnpm --filter web test",
     "typecheck": "pnpm --filter web exec tsc --noEmit",
     "test:e2e": "pnpm --filter web test:e2e"
   }

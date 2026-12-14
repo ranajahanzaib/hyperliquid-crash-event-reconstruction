@@ -2,26 +2,16 @@
 
 import { hierarchy, treemap } from "d3";
 import { FormEvent, useMemo, useState } from "react";
+import { buildMarketCsv, filterMarketRows, formatMarketNotional as money, formatMarketReturn, persistMarketExplorerState as persist, worstDrawdown, type MarketExplorerState, type MarketRow } from "./market-data";
 
-export type SparkPoint = { timestampMs: number; close: number; high: number; low: number };
-export type MarketRow = { market: string; trades: number; quoteNotional: number; accounts: number; open: number; close: number; low: number; high: number; returnPct: number; liquidations: number; liquidationNotional: number; sparkline: SparkPoint[] };
 type SortKey = "market" | "trades" | "quoteNotional" | "liquidations" | "liquidationNotional" | "accounts" | "returnPct";
 type ColumnKey = Exclude<SortKey, "market">;
-export type MarketExplorerState = { query: string; market: string; minNotional: string; maxNotional: string; minReturn: string; maxReturn: string; sort: string; direction: "asc" | "desc"; page: number; area: string; color: string; selected: string[] };
 type Props = { rows: MarketRow[]; initial: MarketExplorerState };
 type TreeItem = MarketRow | { children: MarketRow[] };
 
-const money = (n: number) => n >= 1e9 ? `$${(n / 1e9).toFixed(2)}B` : n >= 1e6 ? `$${(n / 1e6).toFixed(1)}M` : `$${n.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+export type { MarketExplorerState, MarketRow } from "./market-data";
 const fieldLabels: Record<ColumnKey, string> = { trades: "Executions", quoteNotional: "Notional", liquidations: "Liq. fills", liquidationNotional: "Liq. notional", accounts: "Accounts", returnPct: "Return" };
 const defaultColumns: ColumnKey[] = ["trades", "quoteNotional", "liquidationNotional", "accounts", "returnPct"];
-const sortKeys: SortKey[] = ["market", "trades", "quoteNotional", "liquidations", "liquidationNotional", "accounts", "returnPct"];
-const isSort = (value: string): value is SortKey => sortKeys.includes(value as SortKey);
-
-function worstDrawdown(row: MarketRow) {
-  let peak = -Infinity, worst = 0;
-  for (const point of row.sparkline) { peak = Math.max(peak, point.high); if (peak > 0) worst = Math.min(worst, (point.low / peak - 1) * 100); }
-  return Number.isFinite(worst) ? worst : 0;
-}
 
 function Sparkline({ row, large = false }: { row: MarketRow; large?: boolean }) {
   const values = row.sparkline.map(point => point.close);
@@ -31,20 +21,6 @@ function Sparkline({ row, large = false }: { row: MarketRow; large?: boolean }) 
   return <svg className={large ? "market-spark large" : "market-spark"} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${row.market} five-minute observed price trajectory`}><polyline points={points} fill="none" stroke={row.returnPct < 0 ? "#e66d7c" : "#46d6b0"} strokeWidth={large ? 2 : 1.5} vectorEffect="non-scaling-stroke"/></svg>;
 }
 
-function persist(state: MarketExplorerState) {
-  const params = new URLSearchParams();
-  const values: Record<string, string> = {
-    q: state.query, market: state.market, minNotional: state.minNotional, maxNotional: state.maxNotional,
-    minReturn: state.minReturn, maxReturn: state.maxReturn, sort: state.sort, direction: state.direction,
-    page: String(state.page), area: state.area, color: state.color, selected: state.selected.join(","),
-  };
-  for (const [key, value] of Object.entries(values)) if (value) params.set(key, value);
-  const search = params.toString();
-  window.history.replaceState(null, "", `${window.location.pathname}${search ? `?${search}` : ""}`);
-}
-
-function csvCell(value: unknown) { return `"${String(value ?? "").replaceAll('"', '""')}"`; }
-
 export function MarketExplorer({ rows, initial }: Props) {
   const [state, setState] = useState<MarketExplorerState>(initial);
   const [columns, setColumns] = useState<ColumnKey[]>(defaultColumns);
@@ -52,22 +28,7 @@ export function MarketExplorer({ rows, initial }: Props) {
   const [focusMarket, setFocusMarket] = useState<string | null>(initial.market || null);
   const [pageSize, setPageSize] = useState(25);
 
-  const filtered = useMemo(() => {
-    const query = state.query.trim().toLowerCase(), minNotional = Number(state.minNotional), maxNotional = Number(state.maxNotional), minReturn = Number(state.minReturn), maxReturn = Number(state.maxReturn);
-    return rows.filter(row => {
-      if (state.market && row.market.toLowerCase() !== state.market.toLowerCase()) return false;
-      if (query && !row.market.toLowerCase().includes(query)) return false;
-      if (state.minNotional && row.quoteNotional < minNotional) return false;
-      if (state.maxNotional && row.quoteNotional > maxNotional) return false;
-      if (state.minReturn && row.returnPct < minReturn) return false;
-      if (state.maxReturn && row.returnPct > maxReturn) return false;
-      return true;
-    }).sort((a, b) => {
-      const key = isSort(state.sort) ? state.sort : "quoteNotional", aValue = a[key], bValue = b[key];
-      const compare = typeof aValue === "string" ? aValue.localeCompare(String(bValue)) : Number(aValue) - Number(bValue);
-      return compare * (state.direction === "asc" ? 1 : -1);
-    });
-  }, [rows, state]);
+  const filtered = useMemo(() => filterMarketRows(rows, state), [rows, state]);
 
   const maxPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const currentPage = Math.min(state.page, maxPages);
@@ -113,8 +74,7 @@ export function MarketExplorer({ rows, initial }: Props) {
     window.setTimeout(() => document.getElementById("market-table")?.scrollIntoView({ behavior: "smooth", block: "start" }), 0);
   }
   function exportCsv() {
-    const header = ["market", "executions", "quote_notional_proxy", "accounts", "return_pct", "low", "high", "liquidation_fills", "liquidation_notional_proxy"];
-    const content = [header, ...filtered.map(row => [row.market, row.trades, row.quoteNotional, row.accounts, row.returnPct, row.low, row.high, row.liquidations, row.liquidationNotional])].map(line => line.map(csvCell).join(",")).join("\r\n");
+    const content = buildMarketCsv(filtered);
     const url = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }));
     const anchor = document.createElement("a"); anchor.href = url; anchor.download = "market-explorer.csv"; anchor.click(); URL.revokeObjectURL(url);
   }
@@ -127,7 +87,7 @@ export function MarketExplorer({ rows, initial }: Props) {
       case "liquidations": return row.liquidations.toLocaleString();
       case "liquidationNotional": return money(row.liquidationNotional);
       case "accounts": return row.accounts.toLocaleString();
-      case "returnPct": return `${row.returnPct.toFixed(2)}%`;
+      case "returnPct": return formatMarketReturn(row.returnPct);
     }
   };
 
@@ -148,7 +108,17 @@ export function MarketExplorer({ rows, initial }: Props) {
 
     {compareMode && <section className="panel compare-panel"><div className="panel-head"><div><div className="panel-kicker">SIDE-BY-SIDE</div><h2>Market comparison</h2></div><span className="unit-tag">Select up to 4 markets</span></div>{selectedRows.length ? <div className="compare-grid">{selectedRows.map(row => <article key={row.market}><div className="compare-title"><b>{row.market}</b><button type="button" aria-label={`Remove ${row.market} from comparison`} onClick={() => toggleSelection(row.market)}>×</button></div><Sparkline row={row}/><dl><div><dt>Execution notional</dt><dd>{money(row.quoteNotional)}</dd></div><div><dt>Liquidation notional</dt><dd>{money(row.liquidationNotional)}</dd></div><div><dt>Return</dt><dd className={row.returnPct < 0 ? "negative-text" : "positive-text"}>{row.returnPct.toFixed(2)}%</dd></div><div><dt>Peak-to-trough</dt><dd className="negative-text">{worstDrawdown(row).toFixed(2)}%</dd></div></dl></article>)}</div> : <p className="table-empty">Choose markets in the table to compare their observed activity.</p>}</section>}
 
-    <section className="panel treemap-panel"><div className="panel-head"><div><div className="panel-kicker">MARKET UNIVERSE <span>·</span> {filtered.length} MATCHING</div><h2>Market notional treemap</h2></div><span className="unit-tag">Click a tile to focus that market</span></div>{tiles.length ? <div className="treemap-scroll"><svg viewBox="0 0 1000 440" role="group" aria-label="Interactive market treemap" className="market-treemap">{tiles.map(({ row, x, y, width, height }) => <g key={row.market} role="button" tabIndex={0} aria-label={`Focus ${row.market}. Execution notional ${money(row.quoteNotional)}, liquidation notional ${money(row.liquidationNotional)}, return ${row.returnPct.toFixed(2)} percent, drawdown ${worstDrawdown(row).toFixed(2)} percent`} onClick={() => selectMarket(row.market)} onKeyDown={e => { if (e.key === "Enter" || e.key === " ") selectMarket(row.market); }}><rect x={x} y={y} width={width} height={height} rx="2" fill={colorFor(row)} stroke={focusMarket === row.market ? "#fff" : "#101720"} strokeWidth={focusMarket === row.market ? 3 : 1}/>{width > 72 && height > 34 && <><text x={x + 7} y={y + 17} fill="#f4f7fa" fontSize={Math.min(13, Math.max(9, width / 11))} fontWeight="600">{row.market}</text>{width > 112 && height > 54 && <text x={x + 7} y={y + 34} fill="#f0f4f8" fontSize="9">{money(state.area === "quoteNotional" ? row.quoteNotional : row.liquidationNotional)}</text>}</>}<title>{row.market} · Execution {money(row.quoteNotional)} · Liquidation {money(row.liquidationNotional)} · Return {row.returnPct.toFixed(2)}% · Drawdown {worstDrawdown(row).toFixed(2)}%</title></g>)}</svg></div> : <div className="table-empty">No markets match the current filters.</div>}<div className="market-treemap-legend"><span><i className="negative-swatch"/> Negative return / drawdown</span><span><i className="positive-swatch"/> Positive return</span><span>Tile area follows selected notional measure</span></div></section>
+    <section className="panel treemap-panel">
+      <div className="panel-head"><div><div className="panel-kicker">MARKET UNIVERSE <span>·</span> {filtered.length} MATCHING</div><h2>Market notional treemap</h2></div><span className="unit-tag">Click a tile to focus that market</span></div>
+      {tiles.length ? <div className="treemap-scroll"><svg viewBox="0 0 1000 440" role="group" aria-label="Interactive market treemap" className="market-treemap">
+        {tiles.map(({ row, x, y, width, height }) => <g key={row.market}>
+          <rect x={x} y={y} width={width} height={height} rx="2" fill={colorFor(row)} stroke={focusMarket === row.market ? "#fff" : "#101720"} strokeWidth={focusMarket === row.market ? 3 : 1} role="button" tabIndex={0} aria-label={row.market} aria-describedby={`market-tile-description-${row.market}`} onClick={() => selectMarket(row.market)} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") selectMarket(row.market); }}/>
+          {width > 72 && height > 34 && <><text aria-hidden="true" x={x + 7} y={y + 17} fill="#f4f7fa" fontSize={Math.min(13, Math.max(9, width / 11))} fontWeight="600">{row.market}</text>{width > 112 && height > 54 && <text aria-hidden="true" x={x + 7} y={y + 34} fill="#f0f4f8" fontSize="9">{money(state.area === "quoteNotional" ? row.quoteNotional : row.liquidationNotional)}</text>}</>}
+          <desc id={`market-tile-description-${row.market}`}>Execution notional {money(row.quoteNotional)}, liquidation notional {money(row.liquidationNotional)}, observed return {row.returnPct.toFixed(2)} percent, and drawdown {worstDrawdown(row).toFixed(2)} percent.</desc>
+        </g>)}
+      </svg></div> : <div className="table-empty">No markets match the current filters.</div>}
+      <div className="market-treemap-legend"><span><i className="negative-swatch"/> Negative return / drawdown</span><span><i className="positive-swatch"/> Positive return</span><span>Tile area follows selected notional measure</span></div>
+    </section>
 
     <section className="panel table-panel market-table-panel" id="market-table"><div className="panel-head market-table-head"><div><div className="panel-kicker">MARKET RANKING</div><h2>{filtered.length} matching markets</h2></div><label className="page-size">Rows<select value={pageSize} onChange={e => { setPageSize(Number(e.target.value)); update({ ...state, page: 1 }); }}><option value={25}>25</option><option value={50}>50</option><option value={100}>100</option></select></label></div><div className="table-scroll"><table><thead><tr><th>Market</th><th>Trajectory</th>{columns.map(column => <th key={column}><button type="button" className="sort-heading" onClick={() => sortBy(column)}>{fieldLabels[column]}{state.sort === column ? state.direction === "asc" ? " ↑" : " ↓" : ""}</button></th>)}{compareMode && <th>Compare</th>}</tr></thead><tbody>{visibleRows.map(row => <tr key={row.market} className={focusMarket === row.market ? "focused-market-row" : ""}><td><button type="button" className="market-link" onClick={() => selectMarket(row.market)}>{row.market}</button></td><td><Sparkline row={row}/></td>{columns.map(column => <td key={column} className={`mono ${column === "returnPct" ? row.returnPct < 0 ? "negative-text" : "positive-text" : ""}`}>{columnValue(row, column)}</td>)}{compareMode && <td><input type="checkbox" aria-label={`Compare ${row.market}`} checked={state.selected.includes(row.market)} onChange={() => toggleSelection(row.market)}/></td>}</tr>)}</tbody></table></div>{!visibleRows.length && <div className="table-empty">No processed market data is available or matches these filters.</div>}<div className="pagination"><span>Page {currentPage} of {maxPages} · {filtered.length} markets</span><button type="button" disabled={currentPage <= 1} onClick={() => update({ ...state, page: currentPage - 1 })}>Previous</button><button type="button" disabled={currentPage >= maxPages} onClick={() => update({ ...state, page: currentPage + 1 })}>Next</button></div><p className="table-caption">* Price × size quote notional proxy across one-per-trade crossed executions, including market liquidations and excluding backstop transfers. Market price trajectory shows observed five-minute candles, not mark-price performance.</p></section>
   </>;

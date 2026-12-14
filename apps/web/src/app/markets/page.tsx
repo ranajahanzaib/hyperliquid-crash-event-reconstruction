@@ -1,5 +1,6 @@
 import { Shell } from "../components";
-import { MarketExplorer, type MarketExplorerState, type MarketRow } from "./MarketExplorer";
+import { MarketExplorer } from "./MarketExplorer";
+import { parseMarketExplorerState, type MarketRow } from "./market-data";
 
 type Search = Record<string, string | string[] | undefined>;
 
@@ -11,19 +12,9 @@ async function load(): Promise<MarketRow[]> {
   return [];
 }
 
-const first = (value: string | string[] | undefined) => Array.isArray(value) ? value[0] ?? "" : value ?? "";
-
 export default async function Markets({ searchParams }: { searchParams: Promise<Search> }) {
   const [rows, query] = await Promise.all([load(), searchParams]);
-  const sort = first(query.sort);
-  const initial: MarketExplorerState = {
-    query: first(query.q), market: first(query.market), minNotional: first(query.minNotional), maxNotional: first(query.maxNotional),
-    minReturn: first(query.minReturn), maxReturn: first(query.maxReturn), sort: ["market", "trades", "quoteNotional", "liquidations", "liquidationNotional", "accounts", "returnPct"].includes(sort) ? sort : "quoteNotional",
-    direction: first(query.direction) === "asc" ? "asc" : "desc", page: Math.max(1, Number(first(query.page)) || 1),
-    area: first(query.area) === "liquidationNotional" ? "liquidationNotional" : "quoteNotional",
-    color: first(query.color) === "drawdown" ? "drawdown" : "returnPct",
-    selected: first(query.selected).split(",").filter(Boolean).slice(0, 4),
-  };
+  const initial = parseMarketExplorerState(query);
 
   return <Shell active="/markets">
     <div className="page-heading"><div><div className="eyebrow">UNIVERSE <span>·</span> OCTOBER 10 UTC</div><h1>Market explorer</h1><p className="subtitle">Search, compare, and inspect observed execution outcomes across markets</p></div></div>
