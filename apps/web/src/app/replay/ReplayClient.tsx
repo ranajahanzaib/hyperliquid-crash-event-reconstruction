@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { PriceChart, type Candle } from "../components";
+import { clampReplayIndex, formatReplayTime, visibleReplayCandles } from "./replay-data";
 
 export default function ReplayClient({ candles }: { candles: Candle[] }) {
   const [time, setTime] = useState(0);
@@ -24,13 +25,13 @@ export default function ReplayClient({ candles }: { candles: Candle[] }) {
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [candles.length]);
-  const partial = candles.slice(0, time + 1);
+  const partial = visibleReplayCandles(candles, time);
   const current = partial.at(-1);
   return <section className="panel replay-panel">
-    <div className="panel-head"><div><div className="panel-kicker">POINT-IN-TIME VIEW · BTC-PERP</div><h2>{current ? `${new Date(current.time).toISOString().replace("T", " ").slice(0, 19)} UTC` : "No observed candle available"}</h2></div>
+    <div className="panel-head"><div><div className="panel-kicker">POINT-IN-TIME VIEW · BTC-PERP</div><h2>{current ? formatReplayTime(current.time) : "No observed candle available"}</h2></div>
       <label className="unit-tag">SPEED <select aria-label="Playback speed" value={speed} onChange={(e) => setSpeed(Number(e.target.value))}>{[1, 10, 60, 300, 600].map((x) => <option key={x} value={x}>{x}×</option>)}</select></label></div>
     <PriceChart candles={partial}/>
-    <div className="replay-controls"><button onClick={() => { setTime(0); setPlaying(false); }} disabled={!candles.length}>Restart</button><button onClick={() => setTime((t) => Math.max(0, t - 1))} aria-label="Step backward" disabled={!candles.length}>− 1 bar</button><button className="play-button" onClick={() => setPlaying((x) => !x)} disabled={!candles.length}>{playing ? "Pause" : "Play"}</button><button onClick={() => setTime((t) => Math.min(candles.length - 1, t + 1))} aria-label="Step forward" disabled={!candles.length}>+ 1 bar</button><input aria-label="Replay timeline" type="range" min="0" max={Math.max(candles.length - 1, 0)} value={Math.min(time, Math.max(candles.length - 1, 0))} onChange={(e) => { setTime(Number(e.target.value)); setPlaying(false); }} disabled={!candles.length}/><span className="mono replay-count">{partial.length.toLocaleString()} / {candles.length.toLocaleString()} bars</span></div>
+    <div className="replay-controls"><button onClick={() => { setTime(0); setPlaying(false); }} disabled={!candles.length}>Restart</button><button onClick={() => setTime((t) => clampReplayIndex(t - 1, candles.length))} aria-label="Step backward − 1 bar" disabled={!candles.length}>− 1 bar</button><button className="play-button" onClick={() => setPlaying((x) => !x)} disabled={!candles.length}>{playing ? "Pause" : "Play"}</button><button onClick={() => setTime((t) => clampReplayIndex(t + 1, candles.length))} aria-label="Step forward + 1 bar" disabled={!candles.length}>+ 1 bar</button><input aria-label="Replay timeline" type="range" min="0" max={Math.max(candles.length - 1, 0)} value={clampReplayIndex(time, candles.length)} onChange={(e) => { setTime(clampReplayIndex(Number(e.target.value), candles.length)); setPlaying(false); }} disabled={!candles.length}/><span className="mono replay-count">{partial.length.toLocaleString()} / {candles.length.toLocaleString()} bars</span></div>
     <p className="replay-note">Keyboard: Space to play or pause; arrow keys to step. Bars after the replay cursor are not included in the chart.</p>
   </section>;
 }
