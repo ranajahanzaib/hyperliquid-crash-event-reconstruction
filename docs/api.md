@@ -8,6 +8,11 @@ The Axum service listens on port 8080 by default. All routes are under `/api/v1`
 | `GET /api/v1/metadata`                        | Event window and price-basis metadata                                                                          |
 | `GET /api/v1/overview`                        | Derived execution/liquidation summaries and observed BTC one-minute bars                                       |
 | `GET /api/v1/markets?limit=182&sort=volume`   | Market summaries, five-minute price sparkline, liquidation totals, capped to 500; `sort=drawdown` orders by return |
+| `GET /api/v1/markets/{market}`                | Per-market observed execution and liquidation totals, optionally restricted to a UTC time window |
+| `GET /api/v1/markets/{market}/candles?interval=1m&from_ms=...&to_ms=...&limit=500&offset=0` | Reconstructed OHLCV bars at `1s`, `5s`, `15s`, `30s`, `1m`, `5m`, `15m`, or `1h` |
+| `GET /api/v1/markets/{market}/metrics`         | Execution and liquidation counts, notional, volume, side breakdowns, and participants for a UTC time window |
+| `GET /api/v1/markets/{market}/trades`          | Chronological market executions with optional time, raw-side, notional, and pagination filters |
+| `GET /api/v1/markets/{market}/liquidations`    | Market liquidation fills with optional time, position-side, method, notional, and pagination filters |
 | `GET /api/v1/accounts?limit=50&offset=0&prefix=0xabc&sort=turnover&order=desc` | Sorted participant summaries with bounded pagination and optional address prefix |
 | `GET /api/v1/trades?limit=100&offset=0`      | Chronological canonical market executions with quote-notional proxy and raw source side                       |
 | `GET /api/v1/trades/distribution`            | Execution notional buckets and p50/p90/p99 percentiles                                                        |
@@ -21,6 +26,8 @@ The Axum service listens on port 8080 by default. All routes are under `/api/v1`
 | `GET /api/v1/data/quality`                    | Runtime source and validation counts                                                                           |
 
 Analytical routes return `503` with an explanation until local DuckDB tables exist. Invalid account prefixes return `400`. Account-side turnover includes both counterparties to market executions and is not unique market volume. `CRASH_DATA_DIR` selects the directory containing `processed/crash.duckdb`. The API is read-only and limits concurrent analytical requests.
+
+The per-market routes accept inclusive `from_ms` and exclusive `to_ms` UTC epoch-millisecond bounds. Candle requests default to `interval=1m`, accept the intervals listed above, and support `limit` (maximum 500) and `offset` (maximum 100,000). Per-market trade requests accept `side` as the exact raw source label and `min_notional`/`max_notional`; liquidation requests accept `side=long|short|unknown`, `method=market|backstop|unknown`, and notional bounds. All returned prices come from observed executions; candles are not mark-price observations, and the source side is not interpreted as aggressor direction.
 
 Liquidation list, summary, timeline, distribution, market-breakdown, heatmap, and impact routes accept shared filters: `market`, inclusive UTC `from_ms`, exclusive UTC `to_ms`, `side=long|short|unknown`, `method=market|backstop|unknown`, `min_notional`, `max_notional`, and a full `account` address. The list route also accepts `limit` (maximum 500). The summary and charts reflect the filtered selection. Impact price change is the first-to-last market execution return within each observed five-minute bucket; it is descriptive and does not infer causality.
 
