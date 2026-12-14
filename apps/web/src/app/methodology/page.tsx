@@ -29,7 +29,7 @@ const sections = [
   {
     id: "cross-market-synchronization",
     title: "Cross-market synchronization",
-    body: "The research finding computes Pearson correlation from adjacent five-minute close-to-close returns at matching UTC timestamps across the markets returned by the API (maximum 500). The statistic is exploratory and does not establish transmission, lead-lag, or causation.",
+    body: "Cross-market analysis aggregates observed five-minute candles into contiguous 5, 15, 30, or 60 minute intervals without filling gaps. A baseline uses each market's last close at or before the selected timestamp and rejects references more than two intervals old. Pearson and Spearman matrices use matching adjacent log returns and require 20 paired observations. Pre-crash, crash, and post-crash windows are anchored to BTC's largest observed running-high drawdown and are retrospective. Lead-lag pairs shift aligned returns by the selected interval; eligible estimates require 20 pairs and show Fisher-z 95% intervals when defined. The heatmap compares each observed low with its running high. The scatterplot's notional is event-wide while selected-window drawdown changes with the active window. These exploratory associations do not establish transmission or causation.",
   },
   {
     id: "trade-size-distribution",
