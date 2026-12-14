@@ -203,30 +203,29 @@ pub async fn trades(
     Path(market): Path<String>,
     Query(mut p): Query<MarketParams>,
 ) -> Response {
-    if let Some(side) = p.side.as_ref() {
-        if side.is_empty()
+    if let Some(side) = p.side.as_ref()
+        && (side.is_empty()
             || side.len() > 16
             || !side
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
-        {
-            return bad("side must be a short raw source-side label");
-        }
+                .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c)))
+    {
+        return bad("side must be a short raw source-side label");
     }
-    if let Some(n) = p.min_notional {
-        if !n.is_finite() || n < 0.0 {
-            return bad("min_notional must be finite and non-negative");
-        }
+    if let Some(n) = p.min_notional
+        && (!n.is_finite() || n < 0.0)
+    {
+        return bad("min_notional must be finite and non-negative");
     }
-    if let Some(n) = p.max_notional {
-        if !n.is_finite() || n < 0.0 {
-            return bad("max_notional must be finite and non-negative");
-        }
+    if let Some(n) = p.max_notional
+        && (!n.is_finite() || n < 0.0)
+    {
+        return bad("max_notional must be finite and non-negative");
     }
-    if let (Some(a), Some(b)) = (p.min_notional, p.max_notional) {
-        if a > b {
-            return bad("min_notional must not exceed max_notional");
-        }
+    if let (Some(a), Some(b)) = (p.min_notional, p.max_notional)
+        && a > b
+    {
+        return bad("min_notional must not exceed max_notional");
     }
     let (mut w, mut args) = match base_params(&market, &p) {
         Ok(v) => v,
@@ -280,30 +279,30 @@ pub async fn liquidations(
     if !valid_market(&market) {
         return bad("market contains unsupported characters");
     }
-    if let (Some(a), Some(b)) = (p.from_ms, p.to_ms) {
-        if a >= b {
-            return bad("from_ms must be earlier than to_ms");
-        }
+    if let (Some(a), Some(b)) = (p.from_ms, p.to_ms)
+        && a >= b
+    {
+        return bad("from_ms must be earlier than to_ms");
     }
-    if let Some(side) = p.side.as_deref() {
-        if !["long", "short", "unknown"].contains(&side.to_ascii_lowercase().as_str()) {
-            return bad("side must be long, short, or unknown");
-        }
+    if let Some(side) = p.side.as_deref()
+        && !["long", "short", "unknown"].contains(&side.to_ascii_lowercase().as_str())
+    {
+        return bad("side must be long, short, or unknown");
     }
-    if let Some(method) = p.method.as_deref() {
-        if !["market", "backstop", "unknown"].contains(&method.to_ascii_lowercase().as_str()) {
-            return bad("method must be market, backstop, or unknown");
-        }
+    if let Some(method) = p.method.as_deref()
+        && !["market", "backstop", "unknown"].contains(&method.to_ascii_lowercase().as_str())
+    {
+        return bad("method must be market, backstop, or unknown");
     }
     for n in [p.min_notional, p.max_notional].into_iter().flatten() {
         if !n.is_finite() || n < 0.0 {
             return bad("notional bounds must be finite and non-negative");
         }
     }
-    if let (Some(a), Some(b)) = (p.min_notional, p.max_notional) {
-        if a > b {
-            return bad("min_notional must not exceed max_notional");
-        }
+    if let (Some(a), Some(b)) = (p.min_notional, p.max_notional)
+        && a > b
+    {
+        return bad("min_notional must not exceed max_notional");
     }
     let limit = p.limit.unwrap_or(100).clamp(1, MAX_LIMIT);
     let offset = p.offset.unwrap_or(0);
