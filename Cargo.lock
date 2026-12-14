@@ -854,7 +854,6 @@ dependencies = [
 name = "crash-api"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "axum",
  "chrono",
  "duckdb",

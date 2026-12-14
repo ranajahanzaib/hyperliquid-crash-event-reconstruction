@@ -7,6 +7,7 @@ use tokio::sync::Semaphore;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 mod handlers;
+mod market_handlers;
 mod trade_handlers;
 
 #[derive(Clone)]
@@ -264,6 +265,23 @@ async fn main() {
         .route("/api/v1/metadata", get(metadata))
         .route("/api/v1/overview", get(overview))
         .route("/api/v1/markets", get(markets))
+        .route("/api/v1/markets/{market}", get(market_handlers::detail))
+        .route(
+            "/api/v1/markets/{market}/candles",
+            get(market_handlers::candles),
+        )
+        .route(
+            "/api/v1/markets/{market}/metrics",
+            get(market_handlers::metrics),
+        )
+        .route(
+            "/api/v1/markets/{market}/trades",
+            get(market_handlers::trades),
+        )
+        .route(
+            "/api/v1/markets/{market}/liquidations",
+            get(market_handlers::liquidations),
+        )
         .route("/api/v1/accounts", get(accounts))
         .route("/api/v1/accounts/{address}", get(handlers::account_detail))
         .route(
