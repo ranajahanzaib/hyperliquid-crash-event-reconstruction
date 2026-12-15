@@ -1,4 +1,10 @@
-use axum::{Json, Router, extract::Query, http::StatusCode, response::IntoResponse, routing::get};
+use axum::{
+    Json, Router,
+    extract::Query,
+    http::{StatusCode, header::HeaderName},
+    response::IntoResponse,
+    routing::get,
+};
 use duckdb::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -8,6 +14,7 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 mod handlers;
 mod market_handlers;
+mod replay_handlers;
 mod trade_handlers;
 
 #[derive(Clone)]
@@ -282,6 +289,8 @@ async fn main() {
             "/api/v1/markets/{market}/liquidations",
             get(market_handlers::liquidations),
         )
+        .route("/api/v1/replay/manifest", get(replay_handlers::manifest))
+        .route("/api/v1/replay/chunk", get(replay_handlers::chunk))
         .route("/api/v1/accounts", get(accounts))
         .route("/api/v1/accounts/{address}", get(handlers::account_detail))
         .route(
@@ -321,7 +330,18 @@ async fn main() {
             get(handlers::liquidation_impact),
         )
         .route("/api/v1/data/quality", get(quality))
-        .layer(CorsLayer::permissive())
+        .layer(CorsLayer::permissive().expose_headers([
+            HeaderName::from_static("x-replay-stream"),
+            HeaderName::from_static("x-replay-from-ms"),
+            HeaderName::from_static("x-replay-to-ms"),
+            HeaderName::from_static("x-replay-limit"),
+            HeaderName::from_static("x-replay-offset"),
+            HeaderName::from_static("x-replay-has-more"),
+            HeaderName::from_static("x-replay-next-offset"),
+            HeaderName::from_static("x-replay-coverage"),
+            HeaderName::from_static("x-replay-units"),
+            HeaderName::from_static("x-replay-provenance"),
+        ]))
         .layer(TraceLayer::new_for_http())
         .with_state(app);
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
