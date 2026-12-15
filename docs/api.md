@@ -1,5 +1,7 @@
 # Read-only API
 
+The replay workspace advances on completed one-minute boundaries. Its client buffers aligned five-minute chunks and filters every panel to the shared clock. Jump targets use retrospective information and are labeled as such. The execution tape retains the latest 30 executions per minute. Participant increments count addresses by their first observed account fill. Run `crash-cli analyze` after upgrading a prepared database to materialize the replay tables.
+
 The Axum service listens on port 8080 by default. All routes are under `/api/v1`. Responses are JSON; timestamps are UTC, execution notionals are quote-asset proxies, and liquidation rows refer to fills.
 
 | Method and path                               | Response                                                                                                       |
@@ -21,6 +23,8 @@ The Axum service listens on port 8080 by default. All routes are under `/api/v1`
 | `GET /api/v1/markets/{market}/trades`          | Chronological market executions with optional time, raw-side, notional, and pagination filters |
 | `GET /api/v1/markets/{market}/liquidations`    | Market liquidation fills with optional time, position-side, method, notional, and pagination filters |
 | `GET /api/v1/replay/manifest`                   | Available replay streams, observed coverage, event window, formats, and chunk/page limits |
+| `GET /api/v1/replay/workspace/manifest` | Workspace clock bounds, markets, and retrospective jump targets |
+| `GET /api/v1/replay/workspace/chunk?from_ms=...` | Aligned five-minute chunk of minute candles, liquidation totals, new participants, and recent executions |
 | `GET /api/v1/replay/chunk?stream=executions&from_ms=...&to_ms=...&format=json` | Bounded execution or liquidation records in JSON or Arrow IPC |
 | `GET /api/v1/analysis/correlation?interval=5m&method=pearson` | Cross-market matching-return correlation matrix |
 | `GET /api/v1/analysis/lead-lag?market=BTC&other_market=ETH` | Lagged correlation estimates between two markets |

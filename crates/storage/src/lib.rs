@@ -113,6 +113,12 @@ pub fn export(root: &Path) -> Result<()> {
         ("markets", "markets.parquet"),
         ("accounts", "accounts.parquet"),
         ("liquidation_metrics", "liquidation_metrics.parquet"),
+        ("replay_liquidations_1m", "replay_liquidations_1m.parquet"),
+        ("replay_participants_1m", "replay_participants_1m.parquet"),
+        (
+            "replay_execution_tape_1m",
+            "replay_execution_tape_1m.parquet",
+        ),
         ("account_metrics", "account_metrics.parquet"),
         ("trade_size_histograms", "trade_size_histograms.parquet"),
         ("event_phases", "event_phases.parquet"),

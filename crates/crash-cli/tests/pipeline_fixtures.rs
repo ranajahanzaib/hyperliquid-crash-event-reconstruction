@@ -8,6 +8,54 @@ use std::{
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn replay_aggregates_preserve_observed_counts_and_timestamps() {
+    let (data, db) = pipeline_fixture();
+    drop(db);
+    crash_analytics::analyze(&data.0).unwrap();
+    let db = Connection::open(data.0.join("processed/crash.duckdb")).unwrap();
+    let participants: i64 = db
+        .query_row(
+            "SELECT sum(new_participants)::BIGINT FROM replay_participants_1m",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let accounts: i64 = db
+        .query_row("SELECT count(*) FROM accounts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(participants, accounts);
+    let liquidations: f64 = db
+        .query_row(
+            "SELECT sum(notional)::DOUBLE FROM replay_liquidations_1m",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let source: f64 = db
+        .query_row(
+            "SELECT sum(abs(price*size))::DOUBLE FROM liquidation_fills",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!((liquidations - source).abs() < 0.000001);
+    let misplaced: i64 = db.query_row(
+        "SELECT count(*) FROM replay_execution_tape_1m WHERE timestamp_ms<bucket_ms OR timestamp_ms>=bucket_ms+60000",
+        [], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(misplaced, 0);
+    let tape: i64 = db
+        .query_row("SELECT count(*) FROM replay_execution_tape_1m", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let executions: i64 = db
+        .query_row("SELECT count(*) FROM market_executions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tape, executions);
+}
+
 struct FixtureData(PathBuf);
 
 impl Drop for FixtureData {
@@ -44,8 +92,8 @@ fn pipeline_fixture() -> (FixtureData, Connection) {
     let fixture_db = Connection::open_in_memory().unwrap();
     fixture_db
         .execute_batch(&format!(
-            "COPY (SELECT * FROM read_csv_auto('{fills_csv}')) TO '{fills_parquet}' (FORMAT PARQUET);\
-             COPY (SELECT * FROM read_csv_auto('{liquidations_csv}')) TO '{liquidations_parquet}' (FORMAT PARQUET);"
+            "COPY (SELECT * FROM read_csv_auto('{fills_csv}', types={{'address':'VARCHAR','tx_hash':'VARCHAR'}})) TO '{fills_parquet}' (FORMAT PARQUET);\
+             COPY (SELECT * FROM read_csv_auto('{liquidations_csv}', types={{'address':'VARCHAR'}})) TO '{liquidations_parquet}' (FORMAT PARQUET);"
         ))
         .unwrap();
     drop(fixture_db);
