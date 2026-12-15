@@ -29,6 +29,7 @@ enum Command {
     Download,
     Normalize,
     Reconstruct,
+    Analyze,
     Aggregate,
     Validate,
     Benchmark,
@@ -302,7 +303,268 @@ GROUP BY coin,bucket_ms;
     println!("Reconstructed observed 1s, 5s, 15s, 30s, 1m, 5m, 15m, and 1h execution candles.");
     Ok(())
 }
+
+struct AnalysisConfig {
+    rolling_windows: Vec<u64>,
+    intervals: Vec<(String, u64)>,
+    size_buckets: Vec<f64>,
+}
+
+fn analysis_configuration() -> Result<AnalysisConfig> {
+    let windows = std::env::var("CRASH_ROLLING_WINDOWS_MINUTES")
+        .unwrap_or_else(|_| "15,60".into())
+        .split(',')
+        .map(str::trim)
+        .map(str::parse::<u64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if windows.is_empty()
+        || windows
+            .iter()
+            .any(|minutes| *minutes < 5 || *minutes > 1_440 || minutes % 5 != 0)
+        || windows.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        anyhow::bail!(
+            "CRASH_ROLLING_WINDOWS_MINUTES must be strictly increasing, unique multiples of 5 between 5 and 1440"
+        );
+    }
+    let intervals = std::env::var("CRASH_ANALYTICS_INTERVALS")
+        .unwrap_or_else(|_| "5m,15m,1h".into())
+        .split(',')
+        .map(str::trim)
+        .map(|value| match value {
+            "1s" => Ok((value.to_string(), 1_000)),
+            "5s" => Ok((value.to_string(), 5_000)),
+            "15s" => Ok((value.to_string(), 15_000)),
+            "30s" => Ok((value.to_string(), 30_000)),
+            "1m" => Ok((value.to_string(), 60_000)),
+            "5m" => Ok((value.to_string(), 300_000)),
+            "15m" => Ok((value.to_string(), 900_000)),
+            "1h" => Ok((value.to_string(), 3_600_000)),
+            _ => anyhow::bail!("unsupported interval {value:?} in CRASH_ANALYTICS_INTERVALS"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if intervals.is_empty() || intervals.windows(2).any(|pair| pair[0].1 >= pair[1].1) {
+        anyhow::bail!("CRASH_ANALYTICS_INTERVALS must be strictly increasing without duplicates");
+    }
+    let buckets = std::env::var("CRASH_TRADE_SIZE_BUCKETS")
+        .unwrap_or_else(|_| "100,1000,10000,100000,1000000".into())
+        .split(',')
+        .map(str::trim)
+        .map(str::parse::<f64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if buckets.is_empty()
+        || buckets
+            .iter()
+            .any(|value| !value.is_finite() || *value <= 0.0)
+        || buckets.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        anyhow::bail!(
+            "CRASH_TRADE_SIZE_BUCKETS must contain strictly increasing positive finite quote-notional limits"
+        );
+    }
+    Ok(AnalysisConfig {
+        rolling_windows: windows,
+        intervals,
+        size_buckets: buckets,
+    })
+}
+
+fn analyze() -> Result<()> {
+    let AnalysisConfig {
+        rolling_windows,
+        intervals,
+        size_buckets,
+    } = analysis_configuration()?;
+    let c = local_conn()?;
+    let interval_selects = intervals
+        .iter()
+        .map(|(interval, width)| format!("SELECT coin,'{interval}' bar_interval,{width} width,timestamp_ms,close FROM candles_{interval}"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    c.execute_batch(&format!(r#"
+CREATE OR REPLACE TABLE market_returns_5m AS
+WITH lagged AS (
+  SELECT coin,timestamp_ms,close,LAG(timestamp_ms) OVER(PARTITION BY coin ORDER BY timestamp_ms) previous_ms,
+         LAG(close) OVER(PARTITION BY coin ORDER BY timestamp_ms) previous_close
+  FROM candles_5m
+)
+SELECT coin,timestamp_ms,
+       CASE WHEN timestamp_ms-previous_ms=300000 AND close>0 AND previous_close>0
+            THEN ln(close/previous_close) END AS log_return
+FROM lagged;
+
+CREATE OR REPLACE TABLE market_drawdown_5m AS
+WITH running AS (
+  SELECT coin,timestamp_ms,open,high,low,close,
+         max(high) OVER(PARTITION BY coin ORDER BY timestamp_ms ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) running_high,
+         arg_max(timestamp_ms,high) OVER(PARTITION BY coin ORDER BY timestamp_ms ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) peak_timestamp_ms,
+         LAG(close,3) OVER(PARTITION BY coin ORDER BY timestamp_ms) close_15m_ago,
+         LAG(timestamp_ms,3) OVER(PARTITION BY coin ORDER BY timestamp_ms) timestamp_15m_ago
+  FROM candles_5m
+)
+SELECT coin,timestamp_ms,open,high,low,close,running_high,peak_timestamp_ms,
+       (low/running_high-1)*100 AS drawdown_pct,
+       CASE WHEN timestamp_ms-timestamp_15m_ago=900000 AND close_15m_ago>0
+            THEN (close/close_15m_ago-1)*100 END AS price_change_15m_pct,
+       CASE WHEN timestamp_ms-timestamp_15m_ago=900000 AND close_15m_ago>0
+            THEN (close/close_15m_ago-1)*100 END AS decline_15m_pct
+FROM running WHERE running_high>0 AND low>0;
+
+CREATE OR REPLACE TABLE market_trade_size_summary AS
+SELECT coin,count(*) trade_count,avg(abs(size)) mean_base_size,
+       quantile_cont(abs(size),0.5) median_base_size,
+       quantile_cont(abs(size),0.9) p90_base_size,
+       quantile_cont(abs(size),0.99) p99_base_size,
+       avg(abs(price*size)) mean_notional,
+       quantile_cont(abs(price*size),0.5) median_notional,
+       quantile_cont(abs(price*size),0.9) p90_notional,
+       quantile_cont(abs(price*size),0.95) p95_notional,
+       quantile_cont(abs(price*size),0.99) p99_notional,
+       max(abs(price*size)) largest_notional
+FROM market_executions GROUP BY coin;
+
+CREATE OR REPLACE TABLE market_activity_1s AS
+SELECT coin,timestamp_ms,trade_count AS trades_per_second,quote_volume,base_volume,vwap
+FROM candles_1s;
+CREATE OR REPLACE TABLE market_activity_1m AS
+SELECT coin,timestamp_ms,trade_count AS trades_per_minute,quote_volume,base_volume,vwap
+FROM candles_1m;
+
+CREATE OR REPLACE TABLE market_execution_raw_side_flow AS
+SELECT coin,coalesce(side,'unknown') raw_side,count(*) trade_count,
+       sum(abs(price*size)) quote_notional
+FROM market_executions GROUP BY coin,coalesce(side,'unknown');
+
+CREATE OR REPLACE TABLE market_trade_size_ecdf AS
+WITH frequencies AS (
+  SELECT coin,abs(price*size) quote_notional,count(*) frequency
+  FROM market_executions GROUP BY coin,abs(price*size)
+), cumulative AS (
+  SELECT coin,quote_notional,frequency,
+         sum(frequency) OVER(PARTITION BY coin ORDER BY quote_notional ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) cumulative_trades,
+         sum(frequency) OVER(PARTITION BY coin) total_trades
+  FROM frequencies
+)
+SELECT coin,quote_notional,frequency,cumulative_trades,total_trades,
+       cumulative_trades::DOUBLE/NULLIF(total_trades,0) cumulative_fraction
+FROM cumulative;
+
+CREATE OR REPLACE TABLE market_trade_size_log_histogram AS
+WITH grouped AS (
+  SELECT coin,CASE WHEN abs(price*size)=0 THEN -1 ELSE floor(log10(abs(price*size)))::INTEGER END log10_bucket,
+         count(*) trade_count,sum(abs(price*size)) quote_notional
+  FROM market_executions GROUP BY coin,CASE WHEN abs(price*size)=0 THEN -1 ELSE floor(log10(abs(price*size)))::INTEGER END
+), totals AS (
+  SELECT coin,sum(trade_count) total_trades,sum(quote_notional) total_notional FROM grouped GROUP BY coin
+)
+SELECT g.coin,g.log10_bucket,g.trade_count,g.quote_notional,
+       g.trade_count::DOUBLE/NULLIF(t.total_trades,0) trade_fraction,
+       g.quote_notional/NULLIF(t.total_notional,0) notional_fraction
+FROM grouped g JOIN totals t USING(coin);
+
+CREATE OR REPLACE TABLE market_recovery AS
+WITH bounds AS (
+  SELECT coin,first(close ORDER BY timestamp_ms) reference_price,
+         min(low) event_low,arg_min(timestamp_ms,low) low_timestamp_ms,
+         last(close ORDER BY timestamp_ms) final_close
+  FROM candles_5m GROUP BY coin
+), targets AS (
+  SELECT *,CASE WHEN reference_price>event_low THEN event_low+(reference_price-event_low)*0.25 END target_25,
+           CASE WHEN reference_price>event_low THEN event_low+(reference_price-event_low)*0.50 END target_50,
+           CASE WHEN reference_price>event_low THEN event_low+(reference_price-event_low)*0.75 END target_75
+  FROM bounds
+)
+SELECT t.coin,t.reference_price,t.event_low,t.low_timestamp_ms,t.final_close,
+       CASE WHEN t.reference_price>t.event_low THEN (t.reference_price-t.event_low)/t.reference_price*100 END max_observed_loss_pct,
+       CASE WHEN t.reference_price>t.event_low THEN (t.final_close-t.event_low)/(t.reference_price-t.event_low)*100 END loss_recovered_pct,
+       min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_25) time_to_25pct_ms,
+       (min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_25)-t.low_timestamp_ms)/60000.0 minutes_to_25pct,
+       min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_50) time_to_50pct_ms,
+       (min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_50)-t.low_timestamp_ms)/60000.0 minutes_to_50pct,
+       min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_75) time_to_75pct_ms,
+       (min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_75)-t.low_timestamp_ms)/60000.0 minutes_to_75pct,
+       min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.reference_price) time_to_full_recovery_ms,
+       (min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.reference_price)-t.low_timestamp_ms)/60000.0 minutes_to_full_recovery,
+       (t.reference_price>t.event_low AND min(c.timestamp_ms) FILTER(WHERE c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.reference_price) IS NOT NULL) full_recovery_reached
+FROM targets t JOIN candles_5m c USING(coin) GROUP BY ALL;
+
+CREATE OR REPLACE TABLE market_volatility_summary AS
+WITH all_bars AS (
+  {interval_selects}
+), lagged AS (
+  SELECT *,lag(timestamp_ms) OVER(PARTITION BY coin,bar_interval ORDER BY timestamp_ms) previous_ms,
+           lag(close) OVER(PARTITION BY coin,bar_interval ORDER BY timestamp_ms) previous_close
+  FROM all_bars
+), returns AS (
+  SELECT coin,bar_interval,ln(close/previous_close) log_return
+  FROM lagged WHERE timestamp_ms-previous_ms=width AND close>0 AND previous_close>0
+)
+SELECT coin,bar_interval AS interval,count(*) sample_size,stddev_samp(log_return) return_stddev,
+       sqrt(sum(log_return*log_return)) realized_volatility,
+       avg(abs(log_return)) mean_absolute_return
+FROM returns GROUP BY coin,bar_interval;
+"#))?;
+
+    let unions: Vec<String> = rolling_windows.iter().map(|minutes| {
+        let samples = minutes / 5;
+        format!("SELECT coin,timestamp_ms,{minutes}::INTEGER window_minutes,count(log_return) OVER w sample_size,CASE WHEN count(log_return) OVER w={samples} THEN stddev_pop(log_return) OVER w END rolling_return_stddev,CASE WHEN count(log_return) OVER w={samples} THEN avg(abs(log_return)) OVER w END rolling_absolute_return,CASE WHEN count(log_return) OVER w={samples} THEN sqrt(sum(log_return*log_return) OVER w) END realized_volatility FROM market_returns_5m WINDOW w AS (PARTITION BY coin ORDER BY timestamp_ms ROWS BETWEEN {} PRECEDING AND CURRENT ROW)", samples.saturating_sub(1))
+    }).collect();
+    c.execute_batch(&format!(
+        "CREATE OR REPLACE TABLE market_rolling_volatility AS {}",
+        unions.join(" UNION ALL ")
+    ))?;
+
+    let case_expr =
+        size_buckets
+            .iter()
+            .enumerate()
+            .fold(String::from("CASE"), |mut sql, (index, limit)| {
+                use std::fmt::Write as _;
+                let _ = write!(sql, " WHEN quote_notional < {limit} THEN {index}");
+                sql
+            })
+            + &format!(" ELSE {} END", size_buckets.len());
+    use std::fmt::Write as _;
+    let mut lower_bounds = String::from("CASE bucket_index WHEN 0 THEN 0.0");
+    let mut upper_bounds = String::from("CASE");
+    for (index, limit) in size_buckets.iter().enumerate() {
+        use std::fmt::Write as _;
+        let _ = write!(upper_bounds, " WHEN bucket_index={index} THEN {limit}");
+        let _ = write!(lower_bounds, " WHEN {} THEN {limit}", index + 1);
+    }
+    let _ = write!(upper_bounds, " ELSE NULL END");
+    let _ = write!(lower_bounds, " ELSE {} END", size_buckets.last().unwrap());
+    c.execute_batch(&format!(r#"
+CREATE OR REPLACE TABLE market_trade_size_distribution AS
+WITH source AS (
+  SELECT coin,abs(price*size) quote_notional FROM market_executions
+), bucketed AS (
+  SELECT coin,quote_notional,{case_expr} bucket_index FROM source
+), grouped AS (
+  SELECT coin,bucket_index,count(*) trade_count,sum(quote_notional) quote_notional
+  FROM bucketed GROUP BY coin,bucket_index
+), totals AS (
+  SELECT coin,sum(trade_count) total_trades,sum(quote_notional) total_notional FROM grouped GROUP BY coin
+)
+SELECT g.coin,g.bucket_index,
+       {lower_bounds} lower_bound,
+       {upper_bounds} upper_bound,
+       g.trade_count,g.quote_notional,
+       g.trade_count::DOUBLE/NULLIF(t.total_trades,0) trade_fraction,
+       g.quote_notional/NULLIF(t.total_notional,0) notional_fraction
+FROM grouped g JOIN totals t USING(coin);
+"#))?;
+
+    c.execute_batch("CREATE OR REPLACE TABLE market_metrics AS WITH executions AS (SELECT coin,count(*) trade_count,sum(abs(price*size)) quote_volume,sum(size) base_volume,sum(abs(price*size))/NULLIF(sum(size),0) vwap,first(price ORDER BY timestamp,trade_id) open_price,last(price ORDER BY timestamp,trade_id) close_price,max(price) high_price,min(price) low_price,last(price ORDER BY timestamp,trade_id)-first(price ORDER BY timestamp,trade_id) absolute_price_change,(last(price ORDER BY timestamp,trade_id)/NULLIF(first(price ORDER BY timestamp,trade_id),0)-1)*100 percentage_price_change_pct,max(abs(price*size)) largest_execution,arg_min(epoch_ms(timestamp),price) time_of_observed_low_ms FROM market_executions GROUP BY coin), participants AS (SELECT coin,count(DISTINCT address) participants FROM account_fills GROUP BY coin), dd AS (SELECT coin,min(drawdown_pct) max_drawdown_pct,arg_min(timestamp_ms,drawdown_pct) time_of_max_drawdown_ms,min(decline_15m_pct) max_short_window_decline_15m_pct,arg_min(timestamp_ms,decline_15m_pct) time_of_max_short_window_decline_ms FROM market_drawdown_5m GROUP BY coin) SELECT e.*,p.participants,s.mean_base_size,s.median_base_size,s.p90_base_size,s.p99_base_size,s.mean_notional,s.median_notional,s.p90_notional,s.p95_notional,s.p99_notional,d.max_drawdown_pct,d.time_of_max_drawdown_ms,d.max_short_window_decline_15m_pct,d.time_of_max_short_window_decline_ms FROM executions e LEFT JOIN participants p USING(coin) LEFT JOIN market_trade_size_summary s USING(coin) LEFT JOIN dd d USING(coin)")?;
+
+    println!(
+        "Computed market statistics, recovery, observed-interval activity, drawdown, volatility, and configurable trade-size distributions. Raw execution-side flow remains unclassified as aggressor flow because source-side semantics are not independently confirmed."
+    );
+    Ok(())
+}
+
 fn aggregate() -> Result<()> {
+    analyze()?;
     let c = local_conn()?;
     let dir = root().join("aggregates");
     fs::create_dir_all(&dir)?;
@@ -318,6 +580,37 @@ fn aggregate() -> Result<()> {
         ("candles_5m", "candles_5m.parquet"),
         ("candles_15m", "candles_15m.parquet"),
         ("candles_1h", "candles_1h.parquet"),
+        ("market_metrics", "market_metrics.parquet"),
+        ("market_drawdown_5m", "market_drawdown_5m.parquet"),
+        ("market_recovery", "market_recovery.parquet"),
+        ("market_returns_5m", "market_returns_5m.parquet"),
+        (
+            "market_rolling_volatility",
+            "market_rolling_volatility.parquet",
+        ),
+        (
+            "market_volatility_summary",
+            "market_volatility_summary.parquet",
+        ),
+        ("market_activity_1s", "market_activity_1s.parquet"),
+        ("market_activity_1m", "market_activity_1m.parquet"),
+        (
+            "market_trade_size_summary",
+            "market_trade_size_summary.parquet",
+        ),
+        (
+            "market_trade_size_distribution",
+            "market_trade_size_distribution.parquet",
+        ),
+        ("market_trade_size_ecdf", "market_trade_size_ecdf.parquet"),
+        (
+            "market_trade_size_log_histogram",
+            "market_trade_size_log_histogram.parquet",
+        ),
+        (
+            "market_execution_raw_side_flow",
+            "market_execution_raw_side_flow.parquet",
+        ),
     ] {
         let p = dir.join(file).to_string_lossy().replace('\'', "''");
         c.execute_batch(&format!(
@@ -476,6 +769,7 @@ fn main() -> Result<()> {
         Command::Download => download_sources(),
         Command::Normalize => normalize(),
         Command::Reconstruct => reconstruct(),
+        Command::Analyze => analyze(),
         Command::Aggregate => aggregate(),
         Command::Validate => validate(),
         Command::Benchmark => benchmark(),

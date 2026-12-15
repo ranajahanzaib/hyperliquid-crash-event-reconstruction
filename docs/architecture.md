@@ -6,7 +6,7 @@ The `crash-cli` workspace member downloads only the crash-day fill file and Octo
 
 Normalization stores account-side fills as-is, derives single-count crossed executions, identifies conflicting `trade_id` payloads, and keeps crash-file liquidation flags for reconciliation. Canonical liquidation rows come from the separate monthly source, filtered to Hyperliquid and October 10 UTC. Backstop rows remain in the liquidation table but are not treated as market executions.
 
-DuckDB stores the local analytical tables. The pipeline materializes interval candles and exports queryable Parquet files under `data/aggregates`. Validation writes a TSV and JSON report under `data/quality`. These large and derived files are ignored by Git.
+DuckDB stores the local analytical tables. The pipeline materializes interval candles and quantitative metrics for market statistics, 5-minute drawdowns and returns, rolling and realized volatility, recovery milestones, observed-interval trading activity, execution-size distributions/ECDFs, and raw-side notional breakdowns. Aggressor flow and CVD are not labeled from the raw side field because taker-side semantics have not been independently confirmed. The pipeline exports queryable Parquet files under `data/aggregates`. Validation writes a TSV and JSON report under `data/quality`. These large and derived files are ignored by Git.
 
 ```text
 Reservoir Parquet ──> crash-cli ──> local DuckDB ──> Axum API ──> Next.js App Router
