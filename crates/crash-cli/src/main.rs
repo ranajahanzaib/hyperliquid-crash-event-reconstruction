@@ -393,6 +393,28 @@ SELECT coin,timestamp_ms,
             THEN ln(close/previous_close) END AS log_return
 FROM lagged;
 
+CREATE OR REPLACE TABLE market_aggressor_flow_5m AS
+SELECT coin,epoch_ms(timestamp)-epoch_ms(timestamp)%300000 timestamp_ms,
+       count(*) trade_count,
+       sum(CASE WHEN upper(coalesce(side,''))='B' THEN abs(size) ELSE 0 END) buy_initiated_base_volume,
+       sum(CASE WHEN upper(coalesce(side,''))='A' THEN abs(size) ELSE 0 END) sell_initiated_base_volume,
+       sum(CASE WHEN upper(coalesce(side,''))='B' THEN abs(price*size) ELSE 0 END) buy_initiated_quote_notional,
+       sum(CASE WHEN upper(coalesce(side,''))='A' THEN abs(price*size) ELSE 0 END) sell_initiated_quote_notional,
+       sum(CASE WHEN upper(coalesce(side,'')) NOT IN ('A','B') THEN abs(size) ELSE 0 END) unclassified_base_volume,
+       sum(CASE WHEN upper(coalesce(side,'')) NOT IN ('A','B') THEN abs(price*size) ELSE 0 END) unclassified_quote_notional
+FROM market_executions GROUP BY coin,timestamp_ms;
+
+CREATE OR REPLACE TABLE market_cvd_5m AS
+WITH flow AS (
+  SELECT coin,timestamp_ms,buy_initiated_base_volume-sell_initiated_base_volume net_aggressive_base_volume,
+         buy_initiated_quote_notional-sell_initiated_quote_notional net_aggressive_quote_notional
+  FROM market_aggressor_flow_5m
+)
+SELECT coin,timestamp_ms,net_aggressive_base_volume,net_aggressive_quote_notional,
+       sum(net_aggressive_base_volume) OVER(PARTITION BY coin ORDER BY timestamp_ms ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) cumulative_base_volume_delta,
+       sum(net_aggressive_quote_notional) OVER(PARTITION BY coin ORDER BY timestamp_ms ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) cumulative_quote_volume_delta
+FROM flow;
+
 CREATE OR REPLACE TABLE market_drawdown_5m AS
 WITH running AS (
   SELECT coin,timestamp_ms,open,high,low,close,
@@ -558,7 +580,7 @@ FROM grouped g JOIN totals t USING(coin);
     c.execute_batch("CREATE OR REPLACE TABLE market_metrics AS WITH executions AS (SELECT coin,count(*) trade_count,sum(abs(price*size)) quote_volume,sum(size) base_volume,sum(abs(price*size))/NULLIF(sum(size),0) vwap,first(price ORDER BY timestamp,trade_id) open_price,last(price ORDER BY timestamp,trade_id) close_price,max(price) high_price,min(price) low_price,last(price ORDER BY timestamp,trade_id)-first(price ORDER BY timestamp,trade_id) absolute_price_change,(last(price ORDER BY timestamp,trade_id)/NULLIF(first(price ORDER BY timestamp,trade_id),0)-1)*100 percentage_price_change_pct,max(abs(price*size)) largest_execution,arg_min(epoch_ms(timestamp),price) time_of_observed_low_ms FROM market_executions GROUP BY coin), participants AS (SELECT coin,count(DISTINCT address) participants FROM account_fills GROUP BY coin), dd AS (SELECT coin,min(drawdown_pct) max_drawdown_pct,arg_min(timestamp_ms,drawdown_pct) time_of_max_drawdown_ms,min(decline_15m_pct) max_short_window_decline_15m_pct,arg_min(timestamp_ms,decline_15m_pct) time_of_max_short_window_decline_ms FROM market_drawdown_5m GROUP BY coin) SELECT e.*,p.participants,s.mean_base_size,s.median_base_size,s.p90_base_size,s.p99_base_size,s.mean_notional,s.median_notional,s.p90_notional,s.p95_notional,s.p99_notional,d.max_drawdown_pct,d.time_of_max_drawdown_ms,d.max_short_window_decline_15m_pct,d.time_of_max_short_window_decline_ms FROM executions e LEFT JOIN participants p USING(coin) LEFT JOIN market_trade_size_summary s USING(coin) LEFT JOIN dd d USING(coin)")?;
 
     println!(
-        "Computed market statistics, recovery, observed-interval activity, drawdown, volatility, and configurable trade-size distributions. Raw execution-side flow remains unclassified as aggressor flow because source-side semantics are not independently confirmed."
+        "Computed market statistics, recovery, observed-interval activity, drawdown, volatility, configurable trade-size distributions, and five-minute aggressor flow/CVD from crossed executions."
     );
     Ok(())
 }
@@ -584,6 +606,11 @@ fn aggregate() -> Result<()> {
         ("market_drawdown_5m", "market_drawdown_5m.parquet"),
         ("market_recovery", "market_recovery.parquet"),
         ("market_returns_5m", "market_returns_5m.parquet"),
+        (
+            "market_aggressor_flow_5m",
+            "market_aggressor_flow_5m.parquet",
+        ),
+        ("market_cvd_5m", "market_cvd_5m.parquet"),
         (
             "market_rolling_volatility",
             "market_rolling_volatility.parquet",
