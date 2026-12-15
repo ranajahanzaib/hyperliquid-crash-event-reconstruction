@@ -14,6 +14,7 @@ The Axum service listens on port 8080 by default. All routes are under `/api/v1`
 | `GET /api/v1/markets?limit=182&sort=volume`   | Market summaries, five-minute price sparkline, liquidation totals, capped to 500; `sort=drawdown` orders by return |
 | `GET /api/v1/markets/{market}`                | Per-market observed execution and liquidation totals, optionally restricted to a UTC time window |
 | `GET /api/v1/markets/{market}/candles?interval=1m&from_ms=...&to_ms=...&limit=500&offset=0` | Reconstructed OHLCV bars at `1s`, `5s`, `15s`, `30s`, `1m`, `5m`, `15m`, or `1h` |
+| `GET /api/v1/markets/{market}/investigation` | Five-minute research series, volatility, flow, liquidation balance, recovery, size distribution, rankings, and event markers |
 | `GET /api/v1/markets/{market}/metrics`         | Execution and liquidation counts, notional, volume, side breakdowns, and participants for a UTC time window |
 | `GET /api/v1/markets/{market}/trades`          | Chronological market executions with optional time, raw-side, notional, and pagination filters |
 | `GET /api/v1/markets/{market}/liquidations`    | Market liquidation fills with optional time, position-side, method, notional, and pagination filters |
