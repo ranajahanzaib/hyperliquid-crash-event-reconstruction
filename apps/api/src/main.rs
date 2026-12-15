@@ -16,6 +16,7 @@ mod analysis_handlers;
 mod event_detection;
 mod handlers;
 mod market_handlers;
+mod market_research;
 mod replay_handlers;
 mod trade_handlers;
 
@@ -305,6 +306,10 @@ async fn main() {
         )
         .route("/api/v1/markets", get(markets))
         .route("/api/v1/markets/{market}", get(market_handlers::detail))
+        .route(
+            "/api/v1/markets/{market}/investigation",
+            get(market_research::investigation),
+        )
         .route(
             "/api/v1/markets/{market}/candles",
             get(market_handlers::candles),

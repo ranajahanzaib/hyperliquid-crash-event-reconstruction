@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { Kpi, PriceChart, Shell, type Candle } from "./components";
 type Overview = {
   raw: { accountFills: number; participants: number; markets: number };
@@ -136,14 +137,14 @@ export default async function Home() {
               </span>
               <span className="arrow">↗</span>
             </a>
-            <a href="/markets">
+            <Link href="/markets">
               <span className="window-index">02</span>
               <span>
                 <b>Market explorer</b>
                 <small>Compare observed execution outcomes</small>
               </span>
               <span className="arrow">↗</span>
-            </a>
+            </Link>
             <a href="/liquidations">
               <span className="window-index">03</span>
               <span>
