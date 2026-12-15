@@ -4,6 +4,18 @@ The replay workspace advances on completed one-minute boundaries. Its client buf
 
 The Axum service listens on port 8080 by default. All routes are under `/api/v1`. Responses are JSON; timestamps are UTC, execution notionals are quote-asset proxies, and liquidation rows refer to fills.
 
+## API contracts
+
+The machine-readable OpenAPI 3.1 document is available at `/api/v1/openapi.json`. The interactive endpoint explorer is at `/api/v1/docs`. Analytical JSON responses include `units`, `coverage`, and `provenance`. Coverage describes the requested or default event window unless a route provides more specific coverage. Observations can be sparse within that window.
+
+For paginated routes, pass the returned `nextCursor` as `cursor` on the next request while keeping the other filters and sort order unchanged. A cursor cannot be combined with a nonzero offset. The page size can change between requests. A null `nextCursor` indicates the end of the result. Cursors are opaque and should not be modified. The trade, liquidation, market candle, account, account activity execution history, and replay routes support cursors. Arrow replay responses expose the cursor in `x-replay-next-cursor`.
+
+Requests with both `from_ms` and `to_ms` must use an increasing window of at most 24 hours. Replay chunks have a five-minute maximum. Errors include `error`, `code`, `status`, and `message`. Invalid cursors return HTTP 400, and interrupted queries return HTTP 504.
+
+The service supports gzip when requested with `Accept-Encoding: gzip`. Set `CRASH_API_CORS_ORIGINS` to a comma-separated list of allowed origins, or `*` for the default permissive policy. Set `CRASH_API_QUERY_TIMEOUT_SECS` to a value from 1 to 300 to control the query deadline. The default is 60 seconds. The server drains requests on interrupt or termination signals. Database connections are opened read-only.
+
+Request traces are emitted at information level. Set `RUST_LOG` to customize logging.
+
 | Method and path                               | Response                                                                                                       |
 | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | `GET /api/v1/health`                          | Process health                                                                                                 |
