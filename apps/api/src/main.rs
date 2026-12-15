@@ -12,6 +12,7 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
+mod analysis_handlers;
 mod handlers;
 mod market_handlers;
 mod replay_handlers;
@@ -270,7 +271,34 @@ async fn main() {
     let router = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/metadata", get(metadata))
+        .route("/api/v1/coverage", get(analysis_handlers::coverage))
+        .route("/api/v1/events", get(analysis_handlers::events))
+        .route("/api/v1/events/phases", get(analysis_handlers::phases))
+        .route(
+            "/api/v1/events/annotations",
+            get(analysis_handlers::annotations),
+        )
         .route("/api/v1/overview", get(overview))
+        .route(
+            "/api/v1/analysis/correlation",
+            get(analysis_handlers::correlation),
+        )
+        .route(
+            "/api/v1/analysis/lead-lag",
+            get(analysis_handlers::lead_lag),
+        )
+        .route(
+            "/api/v1/analysis/drawdown",
+            get(analysis_handlers::drawdown),
+        )
+        .route(
+            "/api/v1/analysis/recovery",
+            get(analysis_handlers::recovery),
+        )
+        .route(
+            "/api/v1/analysis/synchronization",
+            get(analysis_handlers::synchronization),
+        )
         .route("/api/v1/markets", get(markets))
         .route("/api/v1/markets/{market}", get(market_handlers::detail))
         .route(
@@ -291,6 +319,10 @@ async fn main() {
         )
         .route("/api/v1/replay/manifest", get(replay_handlers::manifest))
         .route("/api/v1/replay/chunk", get(replay_handlers::chunk))
+        .route(
+            "/api/v1/research/findings",
+            get(analysis_handlers::findings),
+        )
         .route("/api/v1/accounts", get(accounts))
         .route("/api/v1/accounts/{address}", get(handlers::account_detail))
         .route(
@@ -330,6 +362,7 @@ async fn main() {
             get(handlers::liquidation_impact),
         )
         .route("/api/v1/data/quality", get(quality))
+        .route("/api/v1/data/manifests", get(analysis_handlers::manifests))
         .layer(CorsLayer::permissive().expose_headers([
             HeaderName::from_static("x-replay-stream"),
             HeaderName::from_static("x-replay-from-ms"),
