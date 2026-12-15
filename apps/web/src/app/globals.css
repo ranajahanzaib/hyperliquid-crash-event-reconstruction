@@ -74,3 +74,4 @@
 .investigate-row-link{padding:3px}
 @media(max-width:850px){.investigation-grid{grid-template-columns:1fr}}
 @media(max-width:650px){.investigation-chart,.investigation-panel{padding:12px 10px}.investigation-chart-host{height:340px}}
+.market-table-panel .market-link,.market-table-panel .investigate-row-link{display:inline-flex;align-items:center;justify-content:center;min-width:28px;min-height:28px;vertical-align:middle}
