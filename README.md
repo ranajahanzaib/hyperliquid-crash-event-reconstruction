@@ -81,7 +81,7 @@ cargo run --release -p crash-cli -- validate
 cargo run --release -p crash-cli -- benchmark
 ```
 
-`aggregate` runs `analyze` before exporting derived Parquet tables. Set `CRASH_ANALYTICS_INTERVALS` to an increasing subset of `1s,5s,15s,30s,1m,5m,15m,1h` (default `5m,15m,1h`) to configure volatility comparisons. Set `CRASH_ROLLING_WINDOWS_MINUTES` to comma-separated, increasing multiples of five between 5 and 1,440 (default `15,60`) to configure rolling return windows. Set `CRASH_TRADE_SIZE_BUCKETS` to comma-separated, increasing positive quote-notional upper bounds (default `100,1000,10000,100000,1000000`) to configure trade-size histograms.
+`aggregate` runs `analyze` before exporting the canonical analytical tables and derived Parquet datasets under `data/aggregates/`, including market/account summaries, liquidation time series, event phases and annotations, validation metrics, and source manifests. Set `CRASH_ANALYTICS_INTERVALS` to an increasing subset of `1s,5s,15s,30s,1m,5m,15m,1h` (default `5m,15m,1h`) to configure volatility comparisons. Set `CRASH_ROLLING_WINDOWS_MINUTES` to comma-separated, increasing multiples of five between 5 and 1,440 (default `15,60`) to configure rolling return windows. Set `CRASH_TRADE_SIZE_BUCKETS` to comma-separated, increasing positive quote-notional upper bounds (default `100,1000,10000,100000,1000000`) to configure trade-size histograms. See [analytical methodology](docs/methodology.md) for table definitions and inclusion rules.
 
 ## Development checks
 

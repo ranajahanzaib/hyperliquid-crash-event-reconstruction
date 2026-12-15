@@ -232,6 +232,210 @@ fn query(conn: &Connection, sql: &str) -> Result<String> {
     }
     Ok(out)
 }
+const QUALITY_METRICS_SQL: &str = "SELECT 'account_fills' metric,count(*)::VARCHAR value FROM account_fills UNION ALL SELECT 'market_executions',count(*)::VARCHAR FROM market_executions UNION ALL SELECT 'liquidation_fills',count(*)::VARCHAR FROM liquidation_fills UNION ALL SELECT 'markets',count(DISTINCT coin)::VARCHAR FROM account_fills UNION ALL SELECT 'unique_participants',count(DISTINCT address)::VARCHAR FROM account_fills UNION ALL SELECT 'market_execution_quote_notional_proxy',sum(abs(price*size))::VARCHAR FROM market_executions UNION ALL SELECT 'canonical_liquidation_notional_proxy',sum(abs(price*size))::VARCHAR FROM liquidation_fills UNION ALL SELECT 'flagged_liquidation_rows_crossed_true',count(*)::VARCHAR FROM crash_fill_liquidations WHERE crossed=true UNION ALL SELECT 'flagged_liquidation_rows_market_method',count(*)::VARCHAR FROM crash_fill_liquidations WHERE liquidation_method='market' UNION ALL SELECT 'flagged_liquidation_rows_backstop_method',count(*)::VARCHAR FROM crash_fill_liquidations WHERE liquidation_method='backstop' UNION ALL SELECT 'crossed_market_liquidation_notional_proxy',sum(abs(price*size))::VARCHAR FROM crash_fill_liquidations WHERE crossed=true AND liquidation_method='market' UNION ALL SELECT 'all_crossed_notional_proxy',sum(abs(price*size))::VARCHAR FROM account_fills WHERE crossed=true UNION ALL SELECT 'bad_prices',count(*)::VARCHAR FROM market_executions WHERE price<=0 UNION ALL SELECT 'bad_sizes',count(*)::VARCHAR FROM market_executions WHERE size<=0 UNION ALL SELECT 'missing_timestamps',count(*)::VARCHAR FROM account_fills WHERE timestamp IS NULL UNION ALL SELECT 'outside_event_window',count(*)::VARCHAR FROM account_fills WHERE timestamp<TIMESTAMPTZ '2025-10-10 00:00:00+00' OR timestamp>=TIMESTAMPTZ '2025-10-11 00:00:00+00' UNION ALL SELECT 'conflicting_trade_ids',count(*)::VARCHAR FROM execution_id_conflicts UNION ALL SELECT 'canonical_market_liquidations',count(*)::VARCHAR FROM liquidation_fills WHERE liquidation_method='market' UNION ALL SELECT 'canonical_backstop_liquidations',count(*)::VARCHAR FROM liquidation_fills WHERE liquidation_method='backstop' UNION ALL SELECT 'unknown_liquidation_method',count(*)::VARCHAR FROM liquidation_fills WHERE liquidation_method IS NULL OR liquidation_method NOT IN ('market','backstop') UNION ALL SELECT 'unknown_liquidation_position_side',count(*)::VARCHAR FROM liquidation_fills WHERE NOT regexp_matches(direction,'(Long|Short)$') UNION ALL SELECT 'flagged_crash_fill_liquidations',count(*)::VARCHAR FROM crash_fill_liquidations UNION ALL SELECT 'liquidation_row_count_difference',abs((SELECT count(*) FROM liquidation_fills)-(SELECT count(*) FROM crash_fill_liquidations))::VARCHAR UNION ALL SELECT 'candle_1s_volume_difference',abs((SELECT sum(quote_volume) FROM candles_1s)-(SELECT sum(abs(price*size)) FROM market_executions))::VARCHAR UNION ALL SELECT 'invalid_ohlc_1s',count(*)::VARCHAR FROM candles_1s WHERE low>high OR open<low OR open>high OR close<low";
+
+fn materialize_quality_report(c: &Connection) -> Result<()> {
+    c.execute_batch(&format!(
+        "CREATE OR REPLACE TABLE data_quality_reports AS WITH metrics AS ({QUALITY_METRICS_SQL}) SELECT metric,value,CASE WHEN metric IN ('bad_prices','bad_sizes','missing_timestamps','outside_event_window','conflicting_trade_ids','invalid_ohlc_1s') AND try_cast(value AS DOUBLE)>0 THEN 'warning' WHEN metric IN ('bad_prices','bad_sizes','missing_timestamps','outside_event_window','conflicting_trade_ids','invalid_ohlc_1s') THEN 'pass' ELSE 'measured' END status,current_timestamp generated_at_utc FROM metrics"
+    ))?;
+    Ok(())
+}
+
+fn materialize_dataset_manifests(c: &Connection) -> Result<()> {
+    let dir = root().join("manifests");
+    let mut selects = Vec::new();
+    if dir.exists() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                let name = path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .context("manifest filename is not valid UTF-8")?
+                    .to_owned();
+                let manifest: SourceManifest = serde_json::from_slice(&fs::read(path)?)?;
+                let maybe_text = |value: Option<String>| {
+                    value
+                        .map(|value| sql_text(&value))
+                        .unwrap_or_else(|| "NULL".into())
+                };
+                let range = manifest
+                    .observed_timestamp_range
+                    .map(|range| {
+                        format!(
+                            "list_value({}, {})::VARCHAR[]",
+                            sql_text(&range[0]),
+                            sql_text(&range[1])
+                        )
+                    })
+                    .unwrap_or_else(|| "NULL".into());
+                selects.push(format!(
+                    "SELECT {} manifest_file,{} source_url,{} revision,{} downloaded_at_utc,{}::UBIGINT bytes,{} sha256,{} schema_fingerprint,{}::UBIGINT row_count,{} observed_timestamp_range,{} status",
+                    sql_text(&name),
+                    sql_text(&manifest.source_url),
+                    sql_text(&manifest.revision),
+                    sql_text(&manifest.downloaded_at_utc),
+                    manifest.bytes,
+                    sql_text(&manifest.sha256),
+                    maybe_text(manifest.schema_fingerprint),
+                    manifest.row_count.map(|value| value.to_string()).unwrap_or_else(|| "NULL".into()),
+                    range,
+                    sql_text(&manifest.status)
+                ));
+            }
+        }
+    }
+    if selects.is_empty() {
+        c.execute_batch("CREATE OR REPLACE TABLE dataset_manifests AS SELECT CAST(NULL AS VARCHAR) manifest_file,CAST(NULL AS VARCHAR) source_url,CAST(NULL AS VARCHAR) revision,CAST(NULL AS VARCHAR) downloaded_at_utc,CAST(NULL AS UBIGINT) bytes,CAST(NULL AS VARCHAR) sha256,CAST(NULL AS UBIGINT) row_count,CAST(NULL AS VARCHAR) schema_fingerprint,CAST(NULL AS VARCHAR[]) observed_timestamp_range,CAST(NULL AS VARCHAR) status WHERE false")?;
+    } else {
+        c.execute_batch(&format!(
+            "CREATE OR REPLACE TABLE dataset_manifests AS {}",
+            selects.join(" UNION ALL ")
+        ))?;
+    }
+    Ok(())
+}
+
+fn sql_text(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn materialize_canonical_tables(c: &Connection) -> Result<()> {
+    let statements = [
+        (
+            "markets",
+            r#"
+CREATE OR REPLACE TABLE markets AS
+WITH source_rows AS (
+  SELECT coin,count(*) account_fill_rows,count(DISTINCT address) participant_count
+  FROM account_fills GROUP BY coin
+), executions AS (
+  SELECT coin,count(*) execution_count,min(epoch_ms(timestamp)) first_execution_ms,
+         max(epoch_ms(timestamp)) last_execution_ms
+  FROM market_executions GROUP BY coin
+)
+SELECT coalesce(s.coin,e.coin) market,coalesce(s.account_fill_rows,0) account_fill_rows,
+       coalesce(e.execution_count,0) execution_count,coalesce(s.participant_count,0) participant_count,
+       e.first_execution_ms,e.last_execution_ms
+FROM source_rows s FULL OUTER JOIN executions e USING(coin);
+"#,
+        ),
+        (
+            "accounts",
+            r#"
+
+CREATE OR REPLACE TABLE accounts AS
+SELECT lower(address) address,count(*) account_fill_rows,count(DISTINCT coin) markets,
+       min(epoch_ms(timestamp)) first_observed_ms,max(epoch_ms(timestamp)) last_observed_ms
+FROM account_fills GROUP BY lower(address);
+"#,
+        ),
+        (
+            "account_metrics",
+            r#"
+
+CREATE OR REPLACE TABLE account_metrics AS
+WITH activity AS (
+  SELECT lower(address) address,count(*) fill_rows,count(DISTINCT coin) markets,
+         sum(abs(price*size)) account_side_turnover,sum(coalesce(realized_pnl,0)) realized_pnl,
+         sum(coalesce(fee,0)) fees,avg(abs(price*size)) mean_fill_notional,
+         quantile_cont(abs(price*size),0.5) p50_fill_notional,
+         quantile_cont(abs(price*size),0.9) p90_fill_notional,
+         quantile_cont(abs(price*size),0.99) p99_fill_notional,max(abs(price*size)) largest_fill_notional
+  FROM account_fills GROUP BY lower(address)
+), liqs AS (
+  SELECT lower(address) address,count(*) liquidation_fills,sum(abs(price*size)) liquidation_notional
+  FROM liquidation_fills GROUP BY lower(address)
+)
+SELECT a.*,coalesce(l.liquidation_fills,0) liquidation_fills,
+       coalesce(l.liquidation_notional,0) liquidation_notional
+FROM activity a LEFT JOIN liqs l USING(address);
+"#,
+        ),
+        (
+            "liquidation_metrics",
+            r#"
+
+CREATE OR REPLACE TABLE liquidation_metrics AS
+WITH buckets AS (
+  SELECT coin,epoch_ms(timestamp)-epoch_ms(timestamp)%300000 timestamp_ms,count(*) liquidation_fills,
+         sum(abs(price*size)) notional,
+         sum(CASE WHEN regexp_matches(direction,'Long$') THEN abs(price*size) ELSE 0 END) long_position_notional,
+         sum(CASE WHEN regexp_matches(direction,'Short$') THEN abs(price*size) ELSE 0 END) short_position_notional,
+         sum(CASE WHEN NOT coalesce(regexp_matches(direction,'(Long|Short)$'),false) THEN abs(price*size) ELSE 0 END) unknown_position_notional,
+         sum(CASE WHEN liquidation_method='market' THEN abs(price*size) ELSE 0 END) market_notional,
+         sum(CASE WHEN liquidation_method='backstop' THEN abs(price*size) ELSE 0 END) backstop_notional,
+         sum(CASE WHEN liquidation_method IS NULL OR liquidation_method NOT IN ('market','backstop') THEN abs(price*size) ELSE 0 END) unknown_method_notional,
+         max(abs(price*size)) largest_fill_notional
+  FROM liquidation_fills GROUP BY coin,timestamp_ms
+)
+SELECT *,sum(notional) OVER(PARTITION BY coin ORDER BY timestamp_ms ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) cumulative_notional
+FROM buckets;
+"#,
+        ),
+        (
+            "trade_size_histograms",
+            r#"
+
+CREATE OR REPLACE TABLE trade_size_histograms AS SELECT * FROM market_trade_size_distribution;
+"#,
+        ),
+        (
+            "event_phases",
+            r#"
+
+CREATE OR REPLACE TABLE event_phases AS
+WITH running AS (
+  SELECT timestamp_ms,high,low,
+         max(high) OVER(ORDER BY timestamp_ms ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) running_high,
+         arg_max(timestamp_ms,high) OVER(ORDER BY timestamp_ms ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) peak_timestamp_ms
+  FROM candles_5m WHERE coin='BTC'
+), bounded AS (
+  SELECT *,low/running_high-1 drawdown FROM running
+), summary AS (
+  SELECT min(timestamp_ms) first_ms,max(timestamp_ms)+300000 end_ms,
+         arg_min(timestamp_ms,drawdown) trough_ms,
+         arg_min(peak_timestamp_ms,drawdown) peak_ms,
+         arg_min(running_high,drawdown) peak_price,
+         arg_min(low,drawdown) trough_price,
+         min(drawdown) drawdown FROM bounded
+)
+SELECT 'october-10-2025' event_id,'BTC' market,'pre-crash' phase,first_ms from_ms,peak_ms to_ms,true to_exclusive,
+       peak_ms peak_timestamp_ms,peak_price,trough_ms trough_timestamp_ms,trough_price,drawdown*100 peak_to_trough_drawdown_pct
+FROM summary WHERE first_ms IS NOT NULL
+UNION ALL
+SELECT 'october-10-2025','BTC','crash',peak_ms,least(trough_ms+300000,end_ms),true,peak_ms,peak_price,trough_ms,trough_price,drawdown*100
+FROM summary WHERE first_ms IS NOT NULL
+UNION ALL
+SELECT 'october-10-2025','BTC','post-trough',least(trough_ms+300000,end_ms),end_ms,true,peak_ms,peak_price,trough_ms,trough_price,drawdown*100
+FROM summary WHERE first_ms IS NOT NULL;
+"#,
+        ),
+        (
+            "event_annotations",
+            r#"
+
+CREATE OR REPLACE TABLE event_annotations AS
+SELECT 'liquidation-intensity' annotation_type,epoch_ms(timestamp)-epoch_ms(timestamp)%300000 timestamp_ms,
+       coin market,count(*) liquidation_fills,sum(abs(price*size)) notional,
+       'Highest observed five-minute liquidation-notional buckets; descriptive, not causal.' provenance
+FROM liquidation_fills GROUP BY timestamp_ms,coin;
+"#,
+        ),
+    ];
+    for (table, statement) in statements {
+        c.execute_batch(statement)
+            .with_context(|| format!("materialize canonical {table} table"))?;
+    }
+    materialize_quality_report(c).context("materialize data_quality_reports table")?;
+    materialize_dataset_manifests(c).context("materialize dataset_manifests table")?;
+    Ok(())
+}
+
 fn local_conn() -> Result<Connection> {
     let db = root().join("processed/crash.duckdb");
     fs::create_dir_all(db.parent().unwrap())?;
@@ -381,7 +585,8 @@ fn analyze() -> Result<()> {
         .map(|(interval, width)| format!("SELECT coin,'{interval}' bar_interval,{width} width,timestamp_ms,close FROM candles_{interval}"))
         .collect::<Vec<_>>()
         .join(" UNION ALL ");
-    c.execute_batch(&format!(r#"
+    let analytics_sql = format!(
+        r#"
 CREATE OR REPLACE TABLE market_returns_5m AS
 WITH lagged AS (
   SELECT coin,timestamp_ms,close,LAG(timestamp_ms) OVER(PARTITION BY coin ORDER BY timestamp_ms) previous_ms,
@@ -495,20 +700,23 @@ WITH bounds AS (
            CASE WHEN reference_price>event_low THEN event_low+(reference_price-event_low)*0.50 END target_50,
            CASE WHEN reference_price>event_low THEN event_low+(reference_price-event_low)*0.75 END target_75
   FROM bounds
+), milestones AS (
+  SELECT t.coin,
+         min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_25) time_to_25pct_ms,
+         min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_50) time_to_50pct_ms,
+         min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_75) time_to_75pct_ms,
+         min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.reference_price) time_to_full_recovery_ms
+  FROM targets t JOIN candles_5m c USING(coin) GROUP BY t.coin
 )
 SELECT t.coin,t.reference_price,t.event_low,t.low_timestamp_ms,t.final_close,
        CASE WHEN t.reference_price>t.event_low THEN (t.reference_price-t.event_low)/t.reference_price*100 END max_observed_loss_pct,
        CASE WHEN t.reference_price>t.event_low THEN (t.final_close-t.event_low)/(t.reference_price-t.event_low)*100 END loss_recovered_pct,
-       min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_25) time_to_25pct_ms,
-       (min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_25)-t.low_timestamp_ms)/60000.0 minutes_to_25pct,
-       min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_50) time_to_50pct_ms,
-       (min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_50)-t.low_timestamp_ms)/60000.0 minutes_to_50pct,
-       min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_75) time_to_75pct_ms,
-       (min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.target_75)-t.low_timestamp_ms)/60000.0 minutes_to_75pct,
-       min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.reference_price) time_to_full_recovery_ms,
-       (min(c.timestamp_ms) FILTER(WHERE t.reference_price>t.event_low AND c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.reference_price)-t.low_timestamp_ms)/60000.0 minutes_to_full_recovery,
-       (t.reference_price>t.event_low AND min(c.timestamp_ms) FILTER(WHERE c.timestamp_ms>t.low_timestamp_ms AND c.close>=t.reference_price) IS NOT NULL) full_recovery_reached
-FROM targets t JOIN candles_5m c USING(coin) GROUP BY ALL;
+       m.time_to_25pct_ms,(m.time_to_25pct_ms-t.low_timestamp_ms)/60000.0 minutes_to_25pct,
+       m.time_to_50pct_ms,(m.time_to_50pct_ms-t.low_timestamp_ms)/60000.0 minutes_to_50pct,
+       m.time_to_75pct_ms,(m.time_to_75pct_ms-t.low_timestamp_ms)/60000.0 minutes_to_75pct,
+       m.time_to_full_recovery_ms,(m.time_to_full_recovery_ms-t.low_timestamp_ms)/60000.0 minutes_to_full_recovery,
+       (t.reference_price>t.event_low AND m.time_to_full_recovery_ms IS NOT NULL) full_recovery_reached
+FROM targets t JOIN milestones m USING(coin);
 
 CREATE OR REPLACE TABLE market_volatility_summary AS
 WITH all_bars AS (
@@ -525,7 +733,14 @@ SELECT coin,bar_interval AS interval,count(*) sample_size,stddev_samp(log_return
        sqrt(sum(log_return*log_return)) realized_volatility,
        avg(abs(log_return)) mean_absolute_return
 FROM returns GROUP BY coin,bar_interval;
-"#))?;
+"#
+    );
+    for (index, statement) in analytics_sql.split(';').enumerate() {
+        if !statement.trim().is_empty() {
+            c.execute_batch(statement)
+                .with_context(|| format!("materialize analytical statement {}", index + 1))?;
+        }
+    }
 
     let unions: Vec<String> = rolling_windows.iter().map(|minutes| {
         let samples = minutes / 5;
@@ -578,16 +793,19 @@ FROM grouped g JOIN totals t USING(coin);
 "#))?;
 
     c.execute_batch("CREATE OR REPLACE TABLE market_metrics AS WITH executions AS (SELECT coin,count(*) trade_count,sum(abs(price*size)) quote_volume,sum(size) base_volume,sum(abs(price*size))/NULLIF(sum(size),0) vwap,first(price ORDER BY timestamp,trade_id) open_price,last(price ORDER BY timestamp,trade_id) close_price,max(price) high_price,min(price) low_price,last(price ORDER BY timestamp,trade_id)-first(price ORDER BY timestamp,trade_id) absolute_price_change,(last(price ORDER BY timestamp,trade_id)/NULLIF(first(price ORDER BY timestamp,trade_id),0)-1)*100 percentage_price_change_pct,max(abs(price*size)) largest_execution,arg_min(epoch_ms(timestamp),price) time_of_observed_low_ms FROM market_executions GROUP BY coin), participants AS (SELECT coin,count(DISTINCT address) participants FROM account_fills GROUP BY coin), dd AS (SELECT coin,min(drawdown_pct) max_drawdown_pct,arg_min(timestamp_ms,drawdown_pct) time_of_max_drawdown_ms,min(decline_15m_pct) max_short_window_decline_15m_pct,arg_min(timestamp_ms,decline_15m_pct) time_of_max_short_window_decline_ms FROM market_drawdown_5m GROUP BY coin) SELECT e.*,p.participants,s.mean_base_size,s.median_base_size,s.p90_base_size,s.p99_base_size,s.mean_notional,s.median_notional,s.p90_notional,s.p95_notional,s.p99_notional,d.max_drawdown_pct,d.time_of_max_drawdown_ms,d.max_short_window_decline_15m_pct,d.time_of_max_short_window_decline_ms FROM executions e LEFT JOIN participants p USING(coin) LEFT JOIN market_trade_size_summary s USING(coin) LEFT JOIN dd d USING(coin)")?;
+    materialize_canonical_tables(&c)?;
 
     println!(
-        "Computed market statistics, recovery, observed-interval activity, drawdown, volatility, configurable trade-size distributions, and five-minute aggressor flow/CVD from crossed executions."
+        "Computed market statistics, canonical market/account/liquidation tables, event phases and annotations, quality reports, source manifests, recovery, activity, volatility, aggressor flow/CVD, and configurable trade-size distributions."
     );
     Ok(())
 }
 
 fn aggregate() -> Result<()> {
     analyze()?;
+    mark_sources_processed()?;
     let c = local_conn()?;
+    materialize_dataset_manifests(&c)?;
     let dir = root().join("aggregates");
     fs::create_dir_all(&dir)?;
     for (table, file) in [
@@ -603,6 +821,15 @@ fn aggregate() -> Result<()> {
         ("candles_15m", "candles_15m.parquet"),
         ("candles_1h", "candles_1h.parquet"),
         ("market_metrics", "market_metrics.parquet"),
+        ("markets", "markets.parquet"),
+        ("accounts", "accounts.parquet"),
+        ("liquidation_metrics", "liquidation_metrics.parquet"),
+        ("account_metrics", "account_metrics.parquet"),
+        ("trade_size_histograms", "trade_size_histograms.parquet"),
+        ("event_phases", "event_phases.parquet"),
+        ("event_annotations", "event_annotations.parquet"),
+        ("data_quality_reports", "data_quality_reports.parquet"),
+        ("dataset_manifests", "dataset_manifests.parquet"),
         ("market_drawdown_5m", "market_drawdown_5m.parquet"),
         ("market_recovery", "market_recovery.parquet"),
         ("market_returns_5m", "market_returns_5m.parquet"),
@@ -644,7 +871,6 @@ fn aggregate() -> Result<()> {
             "COPY {table} TO '{p}' (FORMAT PARQUET, COMPRESSION ZSTD)"
         ))?;
     }
-    mark_sources_processed()?;
     println!(
         "Wrote queryable Parquet aggregate tables under {}",
         dir.display()
@@ -653,9 +879,10 @@ fn aggregate() -> Result<()> {
 }
 fn validate() -> Result<()> {
     let c = local_conn()?;
+    materialize_quality_report(&c)?;
     let report = query(
         &c,
-        "SELECT 'account_fills' metric,count(*)::VARCHAR value FROM account_fills UNION ALL SELECT 'market_executions',count(*)::VARCHAR FROM market_executions UNION ALL SELECT 'liquidation_fills',count(*)::VARCHAR FROM liquidation_fills UNION ALL SELECT 'markets',count(DISTINCT coin)::VARCHAR FROM account_fills UNION ALL SELECT 'unique_participants',count(DISTINCT address)::VARCHAR FROM account_fills UNION ALL SELECT 'market_execution_quote_notional_proxy',sum(abs(price*size))::VARCHAR FROM market_executions UNION ALL SELECT 'canonical_liquidation_notional_proxy',sum(abs(price*size))::VARCHAR FROM liquidation_fills UNION ALL SELECT 'flagged_liquidation_rows_crossed_true',count(*)::VARCHAR FROM crash_fill_liquidations WHERE crossed=true UNION ALL SELECT 'flagged_liquidation_rows_market_method',count(*)::VARCHAR FROM crash_fill_liquidations WHERE liquidation_method='market' UNION ALL SELECT 'flagged_liquidation_rows_backstop_method',count(*)::VARCHAR FROM crash_fill_liquidations WHERE liquidation_method='backstop' UNION ALL SELECT 'crossed_market_liquidation_notional_proxy',sum(abs(price*size))::VARCHAR FROM crash_fill_liquidations WHERE crossed=true AND liquidation_method='market' UNION ALL SELECT 'all_crossed_notional_proxy',sum(abs(price*size))::VARCHAR FROM account_fills WHERE crossed=true UNION ALL SELECT 'bad_prices',count(*)::VARCHAR FROM market_executions WHERE price<=0 UNION ALL SELECT 'bad_sizes',count(*)::VARCHAR FROM market_executions WHERE size<=0 UNION ALL SELECT 'missing_timestamps',count(*)::VARCHAR FROM account_fills WHERE timestamp IS NULL UNION ALL SELECT 'outside_event_window',count(*)::VARCHAR FROM account_fills WHERE timestamp<TIMESTAMPTZ '2025-10-10 00:00:00+00' OR timestamp>=TIMESTAMPTZ '2025-10-11 00:00:00+00' UNION ALL SELECT 'conflicting_trade_ids',count(*)::VARCHAR FROM execution_id_conflicts UNION ALL SELECT 'canonical_market_liquidations',count(*)::VARCHAR FROM liquidation_fills WHERE liquidation_method='market' UNION ALL SELECT 'canonical_backstop_liquidations',count(*)::VARCHAR FROM liquidation_fills WHERE liquidation_method='backstop' UNION ALL SELECT 'unknown_liquidation_method',count(*)::VARCHAR FROM liquidation_fills WHERE liquidation_method IS NULL OR liquidation_method NOT IN ('market','backstop') UNION ALL SELECT 'unknown_liquidation_position_side',count(*)::VARCHAR FROM liquidation_fills WHERE NOT regexp_matches(direction,'(Long|Short)$') UNION ALL SELECT 'flagged_crash_fill_liquidations',count(*)::VARCHAR FROM crash_fill_liquidations UNION ALL SELECT 'liquidation_row_count_difference',abs((SELECT count(*) FROM liquidation_fills)-(SELECT count(*) FROM crash_fill_liquidations))::VARCHAR UNION ALL SELECT 'candle_1s_volume_difference',abs((SELECT sum(quote_volume) FROM candles_1s)-(SELECT sum(abs(price*size)) FROM market_executions))::VARCHAR UNION ALL SELECT 'invalid_ohlc_1s',count(*)::VARCHAR FROM candles_1s WHERE low>high OR open<low OR open>high OR close<low",
+        "SELECT metric,value FROM data_quality_reports ORDER BY metric",
     )?;
     println!("{report}");
     let quality = root().join("quality");
