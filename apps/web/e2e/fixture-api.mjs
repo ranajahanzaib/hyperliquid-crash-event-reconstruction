@@ -30,6 +30,24 @@ const dashboard = {
   recovery: [{ coin: "BTC", reference_price: 100, event_low: 94, final_close: 95, loss_recovered_pct: 16.67, full_recovery_reached: false }],
   coverage: { firstMs: firstTime, lastMs: buckets.at(-1).timestamp_ms }, provenance: "Automated test fixture data only.",
 };
+const replayManifest = {
+  fromMs: firstTime, toMs: firstTime + 10 * 60000, chunkMs: 300000, stepMs: 60000,
+  markets: ["BTC", "ETH", "SOL"], phases: [{ phase: "selloff", timestampMs: firstTime + 240000 }],
+  peakLiquidationMs: firstTime + 360000,
+  drawdowns: ["BTC", "ETH", "SOL"].map(market => ({ market, timestampMs: firstTime + 420000 })),
+  provenance: "Automated test fixture data only.",
+};
+function replayChunk(fromMs) {
+  const minutes = Array.from({ length: 5 }, (_, i) => fromMs + i * 60000);
+  return { fromMs, toMs: fromMs + 300000,
+    candles: minutes.flatMap((timestampMs, i) => replayManifest.markets.map((market, j) => ({
+      market, timestampMs, open: 100+j*10, high: 105+j*10, low: 95-i+j*10, close: 100-i+j*10, volume: 1000+i*100, trades: 2,
+    }))),
+    liquidations: minutes.map(timestampMs => ({ timestampMs, notional: 100, long: 60, short: 40, unknown: 0, fills: 1 })),
+    participants: minutes.map(timestampMs => ({ timestampMs, count: 1 })),
+    tape: minutes.map((timestampMs, i) => ({ market: "BTC", timestampMs: timestampMs+1000, tradeId: String(timestampMs+i), price: 100-i, size: 2, side: "B" })),
+  };
+}
 
 function send(response, status = 200) {
   response.writeHead(status, { "content-type": "application/json; charset=utf-8", "x-fixture-source": "test-only" });
@@ -39,6 +57,12 @@ function send(response, status = 200) {
 const server = createServer((request, response) => {
   const url = new URL(request.url ?? "/", "http://127.0.0.1:8182");
   if (url.pathname === "/health") { response.writeHead(200); response.end("test fixture service ready"); return; }
+  if (url.pathname === "/api/v1/replay/workspace/manifest") { response.payload = replayManifest; send(response); return; }
+  if (url.pathname === "/api/v1/replay/workspace/chunk") {
+    const from = Number(url.searchParams.get("from_ms"));
+    if (![firstTime, firstTime + 300000].includes(from)) { response.payload = { error: "Invalid chunk." }; send(response, 400); return; }
+    response.payload = replayChunk(from); send(response); return;
+  }
   if (url.pathname === "/api/v1/overview/dashboard") { response.payload = dashboard; send(response); return; }
   if (url.pathname === "/api/v1/overview/series") {
     const coin = url.searchParams.get("market");

@@ -19,6 +19,7 @@ mod market_handlers;
 mod market_research;
 mod overview_dashboard;
 mod replay_handlers;
+mod replay_workspace;
 mod trade_handlers;
 
 #[derive(Clone)]
@@ -331,6 +332,14 @@ async fn main() {
         .route(
             "/api/v1/markets/{market}/liquidations",
             get(market_handlers::liquidations),
+        )
+        .route(
+            "/api/v1/replay/workspace/manifest",
+            get(replay_workspace::manifest),
+        )
+        .route(
+            "/api/v1/replay/workspace/chunk",
+            get(replay_workspace::chunk),
         )
         .route("/api/v1/replay/manifest", get(replay_handlers::manifest))
         .route("/api/v1/replay/chunk", get(replay_handlers::chunk))
