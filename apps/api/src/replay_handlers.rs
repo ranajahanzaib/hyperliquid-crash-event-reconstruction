@@ -1,5 +1,8 @@
 //! Bounded point-in-time data delivery for the replay client.
-use crate::{App, connect, data_error};
+use crate::{
+    App, connect, data_error,
+    pagination::{self, Page},
+};
 use arrow::{
     array::{ArrayRef, Float64Array, Int64Array, StringArray},
     datatypes::{DataType, Field, Schema},
@@ -54,6 +57,7 @@ pub struct ChunkQuery {
     format: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    cursor: Option<String>,
 }
 
 struct ReplayRow {
@@ -67,6 +71,15 @@ struct ReplayRow {
     price: f64,
     size: f64,
     notional: f64,
+    cursor: String,
+}
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    from: i64,
+    to: i64,
+    limit: usize,
+    offset: usize,
 }
 
 fn bad(message: &str) -> Response {
@@ -83,14 +96,13 @@ fn valid_market(market: &str) -> bool {
 
 fn stream_rows(
     connection: &duckdb::Connection,
-    stream: Stream,
     query: &ChunkQuery,
-    from_ms: i64,
-    to_ms: i64,
-    limit: usize,
-    offset: usize,
+    bounds: Bounds,
+    page: &Page,
+    cursor_clause: &str,
+    cursor_params: Vec<Db>,
 ) -> duckdb::Result<Vec<ReplayRow>> {
-    let projection = match stream {
+    let projection = match query.stream {
         Stream::Executions => {
             "epoch_ms(timestamp)::BIGINT,coin,trade_id::VARCHAR,CAST(NULL AS VARCHAR),side,CAST(NULL AS VARCHAR),CAST(NULL AS VARCHAR),price,size,abs(price*size)"
         }
@@ -99,21 +111,29 @@ fn stream_rows(
         }
     };
     let mut sql = format!(
-        "SELECT {projection} FROM {} WHERE epoch_ms(timestamp)>=? AND epoch_ms(timestamp)<?",
-        stream.table()
+        "SELECT {projection},{} FROM {} WHERE epoch_ms(timestamp)>=? AND epoch_ms(timestamp)<?",
+        pagination::PROJECTION,
+        query.stream.table()
     );
-    let mut params = vec![Db::BigInt(from_ms), Db::BigInt(to_ms)];
+    let mut params = vec![Db::BigInt(bounds.from), Db::BigInt(bounds.to)];
     if let Some(market) = &query.market {
         sql.push_str(" AND coin=?");
         params.push(Db::Text(market.clone()));
     }
-    sql.push_str(" ORDER BY timestamp,trade_id LIMIT ? OFFSET ?");
-    params.extend([Db::BigInt((limit + 1) as i64), Db::BigInt(offset as i64)]);
+    sql.push_str(cursor_clause);
+    params.extend(cursor_params);
+    sql.push_str(&format!(" ORDER BY {} LIMIT ? OFFSET ?", pagination::ORDER));
+    params.extend([
+        Db::BigInt((bounds.limit + 1) as i64),
+        Db::BigInt(bounds.offset as i64),
+    ]);
     let mut statement = connection.prepare(&sql)?;
     let mut result = statement.query(params_from_iter(params))?;
     let mut rows = Vec::new();
     while let Some(row) = result.next()? {
-        rows.push(map_row(row)?);
+        let mut item = map_row(row)?;
+        item.cursor = page.token(row, 10, None)?;
+        rows.push(item);
     }
     Ok(rows)
 }
@@ -130,6 +150,7 @@ fn map_row(row: &Row) -> duckdb::Result<ReplayRow> {
         price: row.get(7)?,
         size: row.get(8)?,
         notional: row.get(9)?,
+        cursor: String::new(),
     })
 }
 
@@ -194,26 +215,49 @@ pub async fn chunk(State(state): State<App>, Query(query): Query<ChunkQuery>) ->
     if offset > MAX_OFFSET {
         return bad("offset exceeds the supported maximum");
     }
+    let mut cursor_params = Vec::new();
+    let bounds = Bounds {
+        from: from_ms,
+        to: to_ms,
+        limit,
+        offset,
+    };
+    let scope = format!("{from_ms}:{to_ms}:{:?}", query.market);
+    let (page, cursor_clause) = match Page::new(
+        query.stream.as_str(),
+        &scope,
+        &[],
+        query.cursor.as_deref(),
+        offset,
+        &mut cursor_params,
+    ) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
 
     let _permit = state.permits.acquire().await.unwrap();
     let result = (|| -> duckdb::Result<Vec<ReplayRow>> {
         let connection = connect(&state)?;
         stream_rows(
             &connection,
-            query.stream,
             &query,
-            from_ms,
-            to_ms,
-            limit,
-            offset,
+            bounds,
+            &page,
+            &cursor_clause,
+            cursor_params,
         )
     })();
     match result {
         Ok(mut rows) => {
             let has_more = rows.len() > limit;
             rows.truncate(limit);
+            let next_cursor = if has_more {
+                rows.last().map(|row| row.cursor.clone())
+            } else {
+                None
+            };
             if format == "arrow" {
-                match arrow_response(rows, query.stream, from_ms, to_ms, limit, offset, has_more) {
+                match arrow_response(rows, query.stream, bounds, has_more, next_cursor) {
                     Ok(response) => response,
                     Err(error) => data_error(error).into_response(),
                 }
@@ -223,6 +267,7 @@ pub async fn chunk(State(state): State<App>, Query(query): Query<ChunkQuery>) ->
                     "stream": query.stream.as_str(), "fromMs": from_ms, "toMs": to_ms,
                     "data": data, "count": data.len(), "limit": limit, "offset": offset,
                     "hasMore": has_more,
+                    "nextCursor": next_cursor,
                     "nextOffset": if has_more { Some(offset + data.len()) } else { None },
                     "coverage": {"fromMs": from_ms, "toMs": to_ms, "toExclusive": true, "historicalOrderbook": false},
                     "units": {"notional": "absolute price × size quote-asset proxy", "timestamp": "UTC epoch milliseconds"},
@@ -235,23 +280,33 @@ pub async fn chunk(State(state): State<App>, Query(query): Query<ChunkQuery>) ->
 }
 
 fn json_row(row: &ReplayRow) -> Value {
-    json!({
-        "timestampMs": row.timestamp_ms, "market": row.market, "tradeId": row.trade_id,
-        "account": row.address, "side": row.side, "direction": row.direction,
-        "method": row.method, "price": row.price, "size": row.size,
-        "notional": row.notional
+    json!(crate::schemas::ReplayRecord {
+        timestamp_ms: row.timestamp_ms,
+        market: row.market.clone(),
+        trade_id: row.trade_id.clone(),
+        account: row.address.clone(),
+        side: row.side.clone(),
+        direction: row.direction.clone(),
+        method: row.method.clone(),
+        price: row.price,
+        size: row.size,
+        notional: row.notional,
     })
 }
 
 fn arrow_response(
     rows: Vec<ReplayRow>,
     stream: Stream,
-    from_ms: i64,
-    to_ms: i64,
-    limit: usize,
-    offset: usize,
+    bounds: Bounds,
     has_more: bool,
+    next_cursor: Option<String>,
 ) -> std::result::Result<Response, Box<dyn std::error::Error + Send + Sync>> {
+    let Bounds {
+        from: from_ms,
+        to: to_ms,
+        limit,
+        offset,
+    } = bounds;
     let schema = Arc::new(Schema::new(vec![
         Field::new("timestamp_ms", DataType::Int64, false),
         Field::new("market", DataType::Utf8, false),
@@ -354,6 +409,11 @@ fn arrow_response(
         response
             .headers_mut()
             .insert("x-replay-next-offset", HeaderValue::from_str(&next_offset)?);
+    }
+    if let Some(cursor) = next_cursor {
+        response
+            .headers_mut()
+            .insert("x-replay-next-cursor", HeaderValue::from_str(&cursor)?);
     }
     Ok(response)
 }

@@ -20,4 +20,4 @@ chrono = { version = "*", features = ["serde"] }
 polars = { version = "*", default-features = false, features = ["lazy", "parquet", "dtype-datetime", "dtype-decimal"] }
 axum = "*"
 tokio = { version = "*", features = ["full"] }
-tower-http = { version = "*", features = ["cors", "trace"] }
+tower-http = { version = "*", features = ["cors", "trace", "compression-gzip"] }

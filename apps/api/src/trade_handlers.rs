@@ -3,7 +3,10 @@
 //! The `side` field is returned as recorded; it is not interpreted as
 //! aggressor flow because its source semantics are not established here.
 
-use crate::{App, connect, data_error};
+use crate::{
+    App, connect, data_error,
+    pagination::{self, Page},
+};
 use axum::{
     Json,
     extract::{Query, State},
@@ -28,6 +31,7 @@ pub struct TradeFilter {
     max_notional: Option<f64>,
     limit: Option<usize>,
     offset: Option<usize>,
+    cursor: Option<String>,
 }
 
 impl TradeFilter {
@@ -119,37 +123,61 @@ fn query_rows(
 }
 
 pub async fn trades(State(state): State<App>, Query(filter): Query<TradeFilter>) -> Response {
-    let (where_clause, mut params) = match filter.clause() {
+    if filter.offset.unwrap_or(0) > MAX_OFFSET {
+        return bad("offset exceeds the supported maximum");
+    }
+    let (mut where_clause, mut params) = match filter.clause() {
         Ok(value) => value,
         Err(response) => return response,
     };
     let limit = filter.limit();
+    let scope_params = params.clone();
+    let (page, clause) = match Page::new(
+        "trades",
+        &where_clause,
+        &scope_params,
+        filter.cursor.as_deref(),
+        filter.offset(),
+        &mut params,
+    ) {
+        Ok(value) => value,
+        Err(e) => return e,
+    };
+    where_clause.push_str(&clause);
     params.push(Db::BigInt(limit as i64 + 1));
     params.push(Db::BigInt(filter.offset() as i64));
     let _permit = state.permits.acquire().await.unwrap();
     let sql = format!(
-        "SELECT timestamp::VARCHAR,coin,side,price,size,abs(price*size),trade_id::VARCHAR \
+        "SELECT timestamp::VARCHAR,coin,side,price,size,abs(price*size),trade_id::VARCHAR,{} \
          FROM market_executions WHERE {where_clause} \
-         ORDER BY timestamp,trade_id LIMIT ? OFFSET ?"
+         ORDER BY {} LIMIT ? OFFSET ?",
+        pagination::PROJECTION,
+        pagination::ORDER
     );
     let result = (|| -> duckdb::Result<Vec<Value>> {
         let connection = connect(&state)?;
         query_rows(&connection, &sql, params, |row| {
-            Ok(json!({
-                "timestamp": row.get::<_, String>(0)?, "market": row.get::<_, String>(1)?,
-                "side": row.get::<_, Option<String>>(2)?, "price": row.get::<_, f64>(3)?,
-                "size": row.get::<_, f64>(4)?, "notional": row.get::<_, f64>(5)?,
-                "tradeId": row.get::<_, String>(6)?
-            }))
+            page.mark(
+                row,
+                7,
+                json!(crate::schemas::TradeRecord {
+                    timestamp: row.get(0)?,
+                    market: row.get(1)?,
+                    side: row.get(2)?,
+                    price: row.get(3)?,
+                    size: row.get(4)?,
+                    notional: row.get(5)?,
+                    trade_id: row.get(6)?,
+                }),
+            )
         })
     })();
     match result {
         Ok(mut data) => {
-            let has_more = data.len() > limit;
-            data.truncate(limit);
+            let (has_more, next_cursor) = page.finish(&mut data, limit);
             let count = data.len();
             Json(json!({"data": data, "count": count, "limit": limit,
-                "offset": filter.offset(), "hasMore": has_more,
+                "offset": filter.offset(), "hasMore": has_more, "nextCursor":next_cursor,
                 "units": {"notional": "absolute price × size quote-asset proxy"},
                 "sideSemantics": "Raw source-side labels are preserved and are not interpreted as aggressor classifications."}))
                 .into_response()
@@ -294,10 +322,33 @@ impl ThresholdMode {
 
 #[derive(Deserialize, Default)]
 pub struct LargeTradeQuery {
-    #[serde(flatten)]
-    filter: TradeFilter,
+    market: Option<String>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    side: Option<String>,
+    min_notional: Option<f64>,
+    max_notional: Option<f64>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    cursor: Option<String>,
     threshold_mode: Option<String>,
     threshold_value: Option<f64>,
+}
+
+impl LargeTradeQuery {
+    fn filter(&self) -> TradeFilter {
+        TradeFilter {
+            market: self.market.clone(),
+            from_ms: self.from_ms,
+            to_ms: self.to_ms,
+            side: self.side.clone(),
+            min_notional: self.min_notional,
+            max_notional: self.max_notional,
+            limit: self.limit,
+            offset: self.offset,
+            cursor: self.cursor.clone(),
+        }
+    }
 }
 
 pub async fn large(State(state): State<App>, Query(query): Query<LargeTradeQuery>) -> Response {
@@ -322,104 +373,105 @@ pub async fn large(State(state): State<App>, Query(query): Query<LargeTradeQuery
             "threshold_value must be non-negative for fixed, 0..=100 for percentiles, and greater than zero for median_multiple",
         );
     }
-    let (where_clause, params) = match query.filter.clause() {
+    let filter = query.filter();
+    let (where_clause, params) = match filter.clause() {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let limit = query.filter.limit();
-    let offset = query.filter.offset();
+    let limit = filter.limit();
+    let offset = filter.offset();
+    if filter.offset.unwrap_or(0) > MAX_OFFSET {
+        return bad("offset exceeds the supported maximum");
+    }
+    let mut cursor_params = Vec::new();
+    let scope = format!("{where_clause}:{}:{value}", mode.label());
+    let (page, cursor_clause) = match Page::ranked(
+        "large-trades",
+        &scope,
+        &params,
+        filter.cursor.as_deref(),
+        offset,
+        &mut cursor_params,
+        "notional",
+    ) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
     let _permit = state.permits.acquire().await.unwrap();
     let result = (|| -> duckdb::Result<Value> {
         let connection = connect(&state)?;
-        let (sql, threshold) = match mode {
-            ThresholdMode::Fixed => (
-                format!(
-                    "SELECT timestamp::VARCHAR,coin,side,price,size,abs(price*size),trade_id::VARCHAR,? \
-                    FROM market_executions WHERE {where_clause} AND abs(price*size)>=? \
-                    ORDER BY abs(price*size) DESC,timestamp,trade_id LIMIT ? OFFSET ?"
-                ),
-                Some(value),
-            ),
-            ThresholdMode::GlobalPercentile | ThresholdMode::MedianMultiple => {
-                let sql = if matches!(mode, ThresholdMode::GlobalPercentile) {
-                    format!(
-                        "SELECT quantile_cont(abs(price*size),?) FROM market_executions WHERE {where_clause}"
-                    )
-                } else {
-                    format!(
-                        "SELECT median(abs(price*size))*? FROM market_executions WHERE {where_clause}"
-                    )
-                };
-                let mut threshold_params = vec![Db::Double(
-                    if matches!(mode, ThresholdMode::GlobalPercentile) {
-                        value / 100.0
-                    } else {
-                        value
-                    },
-                )];
-                threshold_params.extend(params.clone());
-                let threshold = query_rows(&connection, &sql, threshold_params, |row| {
-                    Ok(json!(row.get::<_, Option<f64>>(0)?))
-                })?
-                .into_iter()
-                .next()
-                .and_then(|item| item.as_f64());
-                (
-                    format!(
-                        "SELECT timestamp::VARCHAR,coin,side,price,size,abs(price*size),trade_id::VARCHAR,? \
-                        FROM market_executions WHERE {where_clause} AND abs(price*size)>=? \
-                        ORDER BY abs(price*size) DESC,timestamp,trade_id LIMIT ? OFFSET ?"
-                    ),
-                    threshold,
-                )
-            }
-            ThresholdMode::MarketPercentile => (
-                format!(
-                    "WITH scoped AS (SELECT timestamp,coin,side,price,size,abs(price*size) notional,trade_id FROM market_executions WHERE {where_clause}), thresholds AS (SELECT coin,quantile_cont(notional,?) threshold FROM scoped GROUP BY coin) \
-                    SELECT s.timestamp::VARCHAR,s.coin,s.side,s.price,s.size,s.notional,s.trade_id::VARCHAR,t.threshold \
-                    FROM scoped s JOIN thresholds t USING(coin) WHERE s.notional>=t.threshold \
-                    ORDER BY s.notional DESC,s.timestamp,s.trade_id LIMIT ? OFFSET ?"
-                ),
-                None,
-            ),
-        };
         let mut query_params = Vec::new();
-        match mode {
-            ThresholdMode::Fixed => {
-                query_params.push(Db::Double(value));
-                query_params.extend(params);
-                query_params.push(Db::Double(value));
-            }
-            ThresholdMode::GlobalPercentile | ThresholdMode::MedianMultiple => {
-                let threshold_value = threshold.unwrap_or(f64::INFINITY);
-                query_params.push(Db::Double(threshold_value));
-                query_params.extend(params);
-                query_params.push(Db::Double(threshold_value));
-            }
+        let (candidates, threshold) = match mode {
             ThresholdMode::MarketPercentile => {
-                query_params.extend(params);
+                query_params.extend(params.clone());
                 query_params.push(Db::Double(value / 100.0));
+                (format!(
+                    "WITH scoped AS (SELECT timestamp,coin,side,price,size,trade_id,address,rowid,abs(price*size)::DOUBLE notional FROM market_executions WHERE {where_clause}),
+                     thresholds AS (SELECT coin,quantile_cont(notional,?) threshold FROM scoped GROUP BY coin),
+                     candidates AS (SELECT s.*,t.threshold FROM scoped s JOIN thresholds t USING(coin) WHERE s.notional>=t.threshold)"
+                ), None)
             }
-        }
-        query_params.push(Db::BigInt(limit as i64 + 1));
-        query_params.push(Db::BigInt(offset as i64));
-        let data = query_rows(&connection, &sql, query_params, |row| {
-            Ok(json!({
-                "timestamp": row.get::<_, String>(0)?, "market": row.get::<_, String>(1)?,
-                "side": row.get::<_, Option<String>>(2)?, "price": row.get::<_, f64>(3)?,
-                "size": row.get::<_, f64>(4)?, "notional": row.get::<_, f64>(5)?,
-                "tradeId": row.get::<_, String>(6)?, "threshold": row.get::<_, f64>(7)?
-            }))
+            _ => {
+                let threshold = match mode {
+                    ThresholdMode::Fixed => Some(value),
+                    ThresholdMode::GlobalPercentile | ThresholdMode::MedianMultiple => {
+                        let sql = if matches!(mode, ThresholdMode::GlobalPercentile) {
+                            format!(
+                                "SELECT quantile_cont(abs(price*size),?) FROM market_executions WHERE {where_clause}"
+                            )
+                        } else {
+                            format!(
+                                "SELECT median(abs(price*size))*? FROM market_executions WHERE {where_clause}"
+                            )
+                        };
+                        let mut p = vec![Db::Double(
+                            if matches!(mode, ThresholdMode::GlobalPercentile) {
+                                value / 100.0
+                            } else {
+                                value
+                            },
+                        )];
+                        p.extend(params.clone());
+                        query_rows(&connection, &sql, p, |r| {
+                            Ok(json!(r.get::<_, Option<f64>>(0)?))
+                        })?
+                        .first()
+                        .and_then(Value::as_f64)
+                    }
+                    ThresholdMode::MarketPercentile => unreachable!(),
+                };
+                let t = threshold.unwrap_or(f64::MAX);
+                query_params.push(Db::Double(t));
+                query_params.extend(params.clone());
+                query_params.push(Db::Double(t));
+                (format!("WITH candidates AS (SELECT timestamp,coin,side,price,size,trade_id,address,rowid,
+                    abs(price*size)::DOUBLE notional,?::DOUBLE threshold FROM market_executions
+                    WHERE {where_clause} AND abs(price*size)>=?)"), threshold)
+            }
+        };
+        query_params.extend(cursor_params);
+        query_params.extend([Db::BigInt((limit + 1) as i64), Db::BigInt(offset as i64)]);
+        let sql = format!("{candidates} SELECT timestamp::VARCHAR,coin,side,price,size,notional,trade_id::VARCHAR,threshold,{},notional::DOUBLE
+            FROM candidates WHERE TRUE {cursor_clause} ORDER BY notional DESC,{} LIMIT ? OFFSET ?", pagination::PROJECTION, pagination::ORDER);
+        let mut data = query_rows(&connection, &sql, query_params, |row| {
+            page.mark_ranked(
+                row,
+                8,
+                json!({
+                    "timestamp": row.get::<_, String>(0)?, "market": row.get::<_, String>(1)?,
+                    "side": row.get::<_, Option<String>>(2)?, "price": row.get::<_, f64>(3)?,
+                    "size": row.get::<_, f64>(4)?, "notional": row.get::<_, f64>(5)?,
+                    "tradeId": row.get::<_, String>(6)?, "threshold": row.get::<_, f64>(7)?
+                }),
+                Some(row.get::<_, f64>(13)?),
+            )
         })?;
-        let mut data = data;
-        let has_more = data.len() > limit;
-        data.truncate(limit);
+        let (has_more, next_cursor) = page.finish(&mut data, limit);
         Ok(
-            json!({"data": data, "count": data.len(), "limit": limit, "offset": offset,
-            "hasMore": has_more, "thresholdMode": mode.label(), "thresholdValue": value,
-            "threshold": threshold,
-            "units": {"notional": "absolute price × size quote-asset proxy"},
-            "sideSemantics": "Raw source-side labels are preserved; no aggressor classification is inferred."}),
+            json!({"data":data,"count":data.len(),"limit":limit,"offset":offset,"hasMore":has_more,
+            "nextCursor":next_cursor,"thresholdMode":mode.label(),"thresholdValue":value,"threshold":threshold,
+            "units":{"notional":"absolute price × size quote-asset proxy"},
+            "sideSemantics":"Raw source-side labels are preserved."}),
         )
     })();
     match result {

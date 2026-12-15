@@ -3,29 +3,36 @@ use axum::{
     extract::Query,
     http::{StatusCode, header::HeaderName},
     response::IntoResponse,
-    routing::get,
 };
-use duckdb::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+    compression::CompressionLayer,
+    cors::{AllowOrigin, CorsLayer},
+    trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer},
+};
 
 mod analysis_handlers;
+mod contract;
 mod event_detection;
 mod handlers;
 mod market_handlers;
 mod market_research;
+mod openapi;
 mod overview_dashboard;
+mod pagination;
 mod replay_handlers;
 mod replay_workspace;
+mod schemas;
 mod trade_handlers;
 
 #[derive(Clone)]
 pub(crate) struct App {
     db: PathBuf,
     permits: Arc<Semaphore>,
+    query_timeout: std::time::Duration,
 }
 #[derive(Deserialize)]
 struct MarketQuery {
@@ -39,11 +46,18 @@ struct AccountQuery {
     prefix: Option<String>,
     sort: Option<String>,
     order: Option<String>,
+    cursor: Option<String>,
 }
-pub(crate) fn connect(state: &App) -> duckdb::Result<Connection> {
-    crash_storage::read_only(&state.db)
+pub(crate) fn connect(state: &App) -> duckdb::Result<contract::TimedConnection> {
+    contract::connect(state)
 }
 pub(crate) fn data_error(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
+    if e.to_string().to_ascii_lowercase().contains("interrupt") {
+        return (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"error":"Query exceeded the time limit","code":"query_timeout"})),
+        );
+    }
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(
@@ -212,7 +226,7 @@ async fn accounts(
     let filter = if prefix.is_empty() {
         "TRUE".to_string()
     } else {
-        format!("a.address ILIKE '{prefix}%'")
+        "a.address ILIKE ?".to_string()
     };
     let limit = p.limit.unwrap_or(50).clamp(1, 500);
     let offset = p.offset.unwrap_or(0);
@@ -237,174 +251,151 @@ async fn accounts(
         Some("asc") => "ASC",
         _ => "DESC",
     };
+    let scope = format!("{prefix}:{sort}:{order}");
+    let (page, cursor_clause, cursor_params) = match pagination::AccountPage::new(
+        &scope,
+        p.cursor.as_deref(),
+        offset,
+        sort,
+        order == "ASC",
+    ) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let sort_value = if sort == "a.address" {
+        "0::DOUBLE".to_string()
+    } else {
+        format!("coalesce({sort},0)::DOUBLE")
+    };
+    let order_value = if sort == "a.address" {
+        sort
+    } else {
+        &sort_value
+    };
+    let tie_breaker = if sort == "a.address" {
+        ""
+    } else {
+        ",a.address ASC"
+    };
+    let mut query_params = Vec::new();
+    if !prefix.is_empty() {
+        query_params.push(duckdb::types::Value::Text(format!("{prefix}%")));
+    }
+    query_params.extend(cursor_params);
     let sql = format!(
-        "WITH a AS (SELECT address,count(*) fill_count,count(DISTINCT coin) markets,sum(abs(price*size)) turnover,sum(coalesce(realized_pnl,0)) realized_pnl,sum(abs(coalesce(fee,0))) fees FROM account_fills GROUP BY address), l AS (SELECT address,count(*) liquidation_fills,sum(abs(price*size)) liquidation_notional FROM liquidation_fills GROUP BY address) SELECT a.address,a.fill_count,a.markets,a.turnover,a.realized_pnl,a.fees,coalesce(l.liquidation_fills,0),coalesce(l.liquidation_notional,0) FROM a LEFT JOIN l USING(address) WHERE {filter} ORDER BY {sort} {order} NULLS LAST,a.address ASC LIMIT {} OFFSET {offset}",
+        "WITH a AS (SELECT address,count(*) fill_count,count(DISTINCT coin) markets,sum(abs(price*size)) turnover,sum(coalesce(realized_pnl,0)) realized_pnl,sum(abs(coalesce(fee,0))) fees FROM account_fills GROUP BY address), l AS (SELECT address,count(*) liquidation_fills,sum(abs(price*size)) liquidation_notional FROM liquidation_fills GROUP BY address) SELECT a.address,a.fill_count,a.markets,a.turnover,a.realized_pnl,a.fees,coalesce(l.liquidation_fills,0),coalesce(l.liquidation_notional,0),{sort_value} FROM a LEFT JOIN l USING(address) WHERE {filter} {cursor_clause} ORDER BY {order_value} {order} {tie_breaker} LIMIT {} OFFSET {offset}",
         limit + 1
     );
     let result = (|| -> duckdb::Result<Vec<Value>> {
         let c = connect(&s)?;
         let mut q = c.prepare(&sql)?;
-        let mut rows = q.query([])?;
+        let mut rows = q.query(duckdb::params_from_iter(query_params))?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
-            out.push(json!({
+            out.push(page.mark(r, json!({
                 "address":r.get::<_,String>(0)?,"accountFillRows":r.get::<_,i64>(1)?,"markets":r.get::<_,i64>(2)?,
                 "accountSideTurnover":r.get::<_,Option<f64>>(3)?,"realizedPnl":r.get::<_,Option<f64>>(4)?,"fees":r.get::<_,Option<f64>>(5)?,
                 "liquidationFills":r.get::<_,i64>(6)?,"liquidationNotional":r.get::<_,f64>(7)?
-            }));
+            }))?);
         }
         Ok(out)
     })();
     match result {
         Ok(mut data) => {
-            let has_more = data.len() > limit;
-            data.truncate(limit);
-            Json(json!({"data":data,"count":data.len(),"limit":limit,"offset":offset,"hasMore":has_more,"sort":p.sort.unwrap_or_else(||"turnover".into()),"order":order.to_lowercase(),"warning":"Account-side turnover includes both sides of market executions; it is not unique market volume. Addresses are pseudonymous source identifiers."})).into_response()
+            let (has_more, next_cursor) = page.finish(&mut data, limit);
+            Json(json!({"data":data,"count":data.len(),"limit":limit,"offset":offset,"hasMore":has_more,"nextCursor":next_cursor,"sort":p.sort.unwrap_or_else(||"turnover".into()),"order":order.to_lowercase(),"warning":"Account-side turnover includes both sides of market executions; it is not unique market volume. Addresses are pseudonymous source identifiers."})).into_response()
         }
         Err(e) => data_error(e).into_response(),
     }
 }
 #[tokio::main]
 async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "tower_http=info,crash_api=info".into()),
+        )
+        .init();
     let root = crash_storage::data_root();
     let app = App {
         db: crash_storage::database_path(&root),
         permits: Arc::new(Semaphore::new(8)),
+        query_timeout: std::time::Duration::from_secs(
+            std::env::var("CRASH_API_QUERY_TIMEOUT_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(60)
+                .clamp(1, 300),
+        ),
     };
-    let router = Router::new()
-        .route("/api/v1/health", get(health))
-        .route("/api/v1/metadata", get(metadata))
-        .route("/api/v1/coverage", get(analysis_handlers::coverage))
-        .route("/api/v1/events", get(analysis_handlers::events))
-        .route("/api/v1/events/phases", get(analysis_handlers::phases))
-        .route(
-            "/api/v1/analysis/event-detection",
-            get(event_detection::detection),
+    let router = openapi::router()
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            contract::contract,
+        ))
+        .layer(CompressionLayer::new())
+        .layer(cors_layer())
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
+                .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
         )
-        .route(
-            "/api/v1/events/annotations",
-            get(analysis_handlers::annotations),
-        )
-        .route("/api/v1/overview", get(overview))
-        .route(
-            "/api/v1/overview/dashboard",
-            get(overview_dashboard::dashboard),
-        )
-        .route("/api/v1/overview/series", get(overview_dashboard::series))
-        .route(
-            "/api/v1/analysis/correlation",
-            get(analysis_handlers::correlation),
-        )
-        .route(
-            "/api/v1/analysis/lead-lag",
-            get(analysis_handlers::lead_lag),
-        )
-        .route(
-            "/api/v1/analysis/drawdown",
-            get(analysis_handlers::drawdown),
-        )
-        .route(
-            "/api/v1/analysis/recovery",
-            get(analysis_handlers::recovery),
-        )
-        .route(
-            "/api/v1/analysis/synchronization",
-            get(analysis_handlers::synchronization),
-        )
-        .route("/api/v1/markets", get(markets))
-        .route("/api/v1/markets/{market}", get(market_handlers::detail))
-        .route(
-            "/api/v1/markets/{market}/investigation",
-            get(market_research::investigation),
-        )
-        .route(
-            "/api/v1/markets/{market}/candles",
-            get(market_handlers::candles),
-        )
-        .route(
-            "/api/v1/markets/{market}/metrics",
-            get(market_handlers::metrics),
-        )
-        .route(
-            "/api/v1/markets/{market}/trades",
-            get(market_handlers::trades),
-        )
-        .route(
-            "/api/v1/markets/{market}/liquidations",
-            get(market_handlers::liquidations),
-        )
-        .route(
-            "/api/v1/replay/workspace/manifest",
-            get(replay_workspace::manifest),
-        )
-        .route(
-            "/api/v1/replay/workspace/chunk",
-            get(replay_workspace::chunk),
-        )
-        .route("/api/v1/replay/manifest", get(replay_handlers::manifest))
-        .route("/api/v1/replay/chunk", get(replay_handlers::chunk))
-        .route(
-            "/api/v1/research/findings",
-            get(analysis_handlers::findings),
-        )
-        .route("/api/v1/accounts", get(accounts))
-        .route("/api/v1/accounts/{address}", get(handlers::account_detail))
-        .route(
-            "/api/v1/accounts/{address}/activity",
-            get(handlers::account_activity),
-        )
-        .route("/api/v1/trades", get(trade_handlers::trades))
-        .route(
-            "/api/v1/trades/distribution",
-            get(trade_handlers::distribution),
-        )
-        .route("/api/v1/trades/flow", get(trade_handlers::flow))
-        .route("/api/v1/trades/large", get(trade_handlers::large))
-        .route("/api/v1/liquidations", get(handlers::liquidations))
-        .route(
-            "/api/v1/liquidations/summary",
-            get(handlers::liquidation_summary),
-        )
-        .route(
-            "/api/v1/liquidations/timeline",
-            get(handlers::liquidation_timeline),
-        )
-        .route(
-            "/api/v1/liquidations/distribution",
-            get(handlers::liquidation_distribution),
-        )
-        .route(
-            "/api/v1/liquidations/markets",
-            get(handlers::liquidation_markets),
-        )
-        .route(
-            "/api/v1/liquidations/heatmap",
-            get(handlers::liquidation_heatmap),
-        )
-        .route(
-            "/api/v1/liquidations/impact",
-            get(handlers::liquidation_impact),
-        )
-        .route("/api/v1/data/quality", get(quality))
-        .route("/api/v1/data/manifests", get(analysis_handlers::manifests))
-        .layer(CorsLayer::permissive().expose_headers([
-            HeaderName::from_static("x-replay-stream"),
-            HeaderName::from_static("x-replay-from-ms"),
-            HeaderName::from_static("x-replay-to-ms"),
-            HeaderName::from_static("x-replay-limit"),
-            HeaderName::from_static("x-replay-offset"),
-            HeaderName::from_static("x-replay-has-more"),
-            HeaderName::from_static("x-replay-next-offset"),
-            HeaderName::from_static("x-replay-coverage"),
-            HeaderName::from_static("x-replay-units"),
-            HeaderName::from_static("x-replay-provenance"),
-        ]))
-        .layer(TraceLayer::new_for_http())
         .with_state(app);
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let bind = std::env::var("CRASH_API_BIND").unwrap_or_else(|_| "127.0.0.1".into());
     let listener = tokio::net::TcpListener::bind(format!("{bind}:{port}"))
         .await
         .unwrap();
-    axum::serve(listener, router).await.unwrap();
+    tracing::info!(address = %listener.local_addr().unwrap(), "API listening");
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown())
+        .await
+        .unwrap();
+}
+
+fn cors_layer() -> CorsLayer {
+    let origins = std::env::var("CRASH_API_CORS_ORIGINS").unwrap_or_else(|_| "*".into());
+    let layer = if origins.trim() == "*" {
+        CorsLayer::permissive()
+    } else {
+        let allowed = origins
+            .split(',')
+            .filter_map(|origin| origin.trim().parse::<axum::http::HeaderValue>().ok())
+            .collect::<Vec<_>>();
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(allowed))
+            .allow_methods([axum::http::Method::GET, axum::http::Method::OPTIONS])
+            .allow_headers([axum::http::header::CONTENT_TYPE])
+    };
+    layer.expose_headers([
+        HeaderName::from_static("x-replay-stream"),
+        HeaderName::from_static("x-replay-from-ms"),
+        HeaderName::from_static("x-replay-to-ms"),
+        HeaderName::from_static("x-replay-limit"),
+        HeaderName::from_static("x-replay-offset"),
+        HeaderName::from_static("x-replay-has-more"),
+        HeaderName::from_static("x-replay-next-offset"),
+        HeaderName::from_static("x-replay-next-cursor"),
+        HeaderName::from_static("x-replay-coverage"),
+        HeaderName::from_static("x-replay-units"),
+        HeaderName::from_static("x-replay-provenance"),
+    ])
+}
+
+async fn shutdown() {
+    let interrupt = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("install interrupt handler");
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install termination handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! { _ = interrupt => {}, _ = terminate => {} }
 }

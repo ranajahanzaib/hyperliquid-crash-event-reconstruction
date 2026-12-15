@@ -2,7 +2,10 @@
 //!
 //! All SQL is parameterized; user input is never interpolated into statements.
 
-use crate::{App, connect, data_error};
+use crate::{
+    App, connect, data_error,
+    pagination::{self, Page},
+};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -59,6 +62,7 @@ pub struct LiqFilter {
     max_notional: Option<f64>,
     account: Option<String>,
     limit: Option<usize>,
+    cursor: Option<String>,
 }
 
 impl LiqFilter {
@@ -142,38 +146,67 @@ impl LiqFilter {
 }
 
 pub async fn liquidations(State(s): State<App>, Query(f): Query<LiqFilter>) -> Response {
-    let (wh, mut params) = match f.clause() {
+    let (mut wh, mut params) = match f.clause() {
         Ok(x) => x,
         Err(e) => return e,
     };
     let limit = clamp_limit(f.limit, 100);
-    params.push(Db::BigInt(limit as i64));
+    let scope_params = params.clone();
+    let (page, clause) = match Page::ranked(
+        "liquidations",
+        &wh,
+        &scope_params,
+        f.cursor.as_deref(),
+        0,
+        &mut params,
+        "abs(price*size)::DOUBLE",
+    ) {
+        Ok(value) => value,
+        Err(e) => return e,
+    };
+    wh.push_str(&clause);
+    params.push(Db::BigInt((limit + 1) as i64));
     let _permit = s.permits.acquire().await.unwrap();
     let sql = format!(
-        "SELECT timestamp::VARCHAR,coin,address,direction,liquidation_method,price,size,realized_pnl,trade_id \
-         FROM liquidation_fills WHERE {wh} ORDER BY abs(price*size) DESC, trade_id LIMIT ?"
+        "SELECT timestamp::VARCHAR,coin,address,direction,liquidation_method,price,size,realized_pnl,trade_id,{},abs(price*size)::DOUBLE \
+         FROM liquidation_fills WHERE {wh} ORDER BY abs(price*size)::DOUBLE DESC, {} LIMIT ?",
+        pagination::PROJECTION,
+        pagination::ORDER
     );
     let result = (|| -> duckdb::Result<Vec<Value>> {
         let c = connect(&s)?;
         run(&c, &sql, params, |r| {
             let price: f64 = r.get(5)?;
             let size: f64 = r.get(6)?;
-            Ok(json!({
-                "timestamp": r.get::<_, String>(0)?, "market": r.get::<_, String>(1)?,
-                "account": r.get::<_, String>(2)?, "direction": r.get::<_, String>(3)?,
-                "method": r.get::<_, Option<String>>(4)?, "price": price, "size": size,
-                "notional": (price * size).abs(), "realizedPnl": r.get::<_, Option<f64>>(7)?,
-                "tradeId": r.get::<_, u64>(8)?.to_string()
-            }))
+            page.mark_ranked(
+                r,
+                9,
+                json!(crate::schemas::LiquidationRecord {
+                    timestamp: r.get(0)?,
+                    market: r.get(1)?,
+                    account: r.get(2)?,
+                    direction: r.get(3)?,
+                    method: r.get(4)?,
+                    price,
+                    size,
+                    notional: (price * size).abs(),
+                    realized_pnl: r.get(7)?,
+                    trade_id: r.get::<_, u64>(8)?.to_string(),
+                }),
+                Some(r.get::<_, f64>(14)?),
+            )
         })
     })();
     match result {
-        Ok(v) => Json(json!({
-            "data": v, "count": v.len(),
+        Ok(mut v) => {
+            let (has_more, next_cursor) = page.finish(&mut v, limit);
+            Json(json!({
+            "data": v, "count": v.len(), "limit":limit,"hasMore":has_more,"nextCursor":next_cursor,
             "units": {"notional": "USDC proxy per fill"},
             "warning": "Rows are liquidation fills, not unique liquidation events."
         }))
-        .into_response(),
+        .into_response()
+        }
         Err(e) => data_error(e).into_response(),
     }
 }
@@ -577,6 +610,7 @@ fn futures_free(c: &Connection, address: &str) -> duckdb::Result<(i64, i64)> {
 pub struct ActivityQuery {
     limit: Option<usize>,
     offset: Option<usize>,
+    cursor: Option<String>,
 }
 
 pub async fn account_activity(
@@ -593,6 +627,17 @@ pub async fn account_activity(
     if offset > MAX_OFFSET {
         return bad("offset exceeds the supported maximum");
     }
+    let mut history_cursor_params = Vec::new();
+    let (history_page, history_clause) = match Page::reverse(
+        "account-activity",
+        &address,
+        p.cursor.as_deref(),
+        offset,
+        &mut history_cursor_params,
+    ) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
     let _permit = s.permits.acquire().await.unwrap();
     let result = (|| -> duckdb::Result<Option<Value>> {
         let c = connect(&s)?;
@@ -674,8 +719,8 @@ pub async fn account_activity(
         let position_direction_transitions = run(
             &c,
             "WITH ordered AS (SELECT timestamp,trade_id,direction,lag(direction) OVER (ORDER BY timestamp,trade_id) previous_direction,\
-             row_number() OVER (ORDER BY timestamp,trade_id) sequence FROM account_fills WHERE lower(address)=?)\
-             SELECT timestamp::VARCHAR,previous_direction,direction FROM ordered\
+             row_number() OVER (ORDER BY timestamp,trade_id) sequence FROM account_fills WHERE lower(address)=?) \
+             SELECT timestamp::VARCHAR,previous_direction,direction FROM ordered \
              WHERE sequence>1 AND previous_direction IS DISTINCT FROM direction ORDER BY timestamp,trade_id LIMIT 500",
             a(),
             |r| {
@@ -705,17 +750,21 @@ pub async fn account_activity(
             },
         )?;
         let mut params = a();
+        params.extend(history_cursor_params);
         params.push(Db::BigInt(limit as i64 + 1));
         params.push(Db::BigInt(offset as i64));
         let mut history = run(
             &c,
-            "SELECT timestamp::VARCHAR,coin,side,direction,price,size,realized_pnl,fee,crossed,trade_id \
-             FROM account_fills WHERE lower(address)=? ORDER BY timestamp DESC, trade_id DESC LIMIT ? OFFSET ?",
+            &format!(
+                "SELECT timestamp::VARCHAR,coin,side,direction,price,size,realized_pnl,fee,crossed,trade_id,{} \
+             FROM account_fills WHERE lower(address)=? {history_clause} ORDER BY epoch_us(timestamp) DESC,coin DESC,trade_id::VARCHAR DESC,coalesce(address,'') DESC,rowid DESC LIMIT ? OFFSET ?",
+                pagination::PROJECTION
+            ),
             params,
             |r| {
                 let price: f64 = r.get(4)?;
                 let size: f64 = r.get(5)?;
-                Ok(json!({
+                history_page.mark(r, 10, json!({
                     "timestamp": r.get::<_, String>(0)?, "market": r.get::<_, String>(1)?,
                     "side": r.get::<_, Option<String>>(2)?, "direction": r.get::<_, Option<String>>(3)?,
                     "price": price, "size": size, "notional": (price * size).abs(),
@@ -725,8 +774,7 @@ pub async fn account_activity(
                 }))
             },
         )?;
-        let has_more = history.len() > limit;
-        history.truncate(limit);
+        let (has_more, next_cursor) = history_page.finish(&mut history, limit);
         let mut lparams = a();
         lparams.push(Db::BigInt(limit as i64));
         let liquidations = run(
@@ -751,7 +799,7 @@ pub async fn account_activity(
             "tradeSizeDistribution": trade_size_distribution,
             "positionDirectionTransitions": position_direction_transitions,
             "realizedPnlTimeline": {"interval": "5m", "data": timeline},
-            "executionHistory": {"data": history, "limit": limit, "offset": offset, "hasMore": has_more},
+            "executionHistory": {"data": history, "limit": limit, "offset": offset, "hasMore": has_more, "nextCursor":next_cursor},
             "liquidationHistory": liquidations
         })))
     })();

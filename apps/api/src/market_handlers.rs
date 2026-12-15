@@ -1,5 +1,8 @@
 //! Per-market detail, candle, metric, execution, and liquidation endpoints.
-use crate::{App, connect, data_error};
+use crate::{
+    App, connect, data_error,
+    pagination::{self, Page},
+};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -24,6 +27,7 @@ pub struct MarketParams {
     side: Option<String>,
     min_notional: Option<f64>,
     max_notional: Option<f64>,
+    cursor: Option<String>,
 }
 
 fn bad(message: &str) -> Response {
@@ -143,25 +147,31 @@ pub async fn candles(
         conditions.push("timestamp_ms<?".into());
         args.push(Db::BigInt(v));
     }
+    let scope = format!("candles:{market}:{table}:{:?}:{:?}", p.from_ms, p.to_ms);
+    let (page, clause, cursor_params) =
+        match pagination::TimePage::new(&scope, p.cursor.as_deref(), offset) {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+    args.extend(cursor_params);
     args.extend([Db::BigInt((limit + 1) as i64), Db::BigInt(offset as i64)]);
     let sql = format!(
-        "SELECT timestamp_ms,open,high,low,close,base_volume,quote_volume,vwap,trade_count FROM {table} WHERE {} ORDER BY timestamp_ms LIMIT ? OFFSET ?",
-        conditions.join(" AND ")
+        "SELECT timestamp_ms,open,high,low,close,base_volume,quote_volume,vwap,trade_count FROM {table} WHERE {} {clause} ORDER BY timestamp_ms LIMIT ? OFFSET ?",
+        conditions.join(" AND "),
     );
     let _permit = s.permits.acquire().await.unwrap();
     let result = (|| -> duckdb::Result<Vec<Value>> {
         let c = connect(&s)?;
         rows(&c, &sql, args, |r| {
-            Ok(
+            page.mark(r,
                 json!({"timestampMs":r.get::<_,i64>(0)?,"open":r.get::<_,f64>(1)?,"high":r.get::<_,f64>(2)?,"low":r.get::<_,f64>(3)?,"close":r.get::<_,f64>(4)?,"baseVolume":r.get::<_,f64>(5)?,"quoteVolume":r.get::<_,f64>(6)?,"vwap":r.get::<_,Option<f64>>(7)?,"trades":r.get::<_,i64>(8)?}),
             )
         })
     })();
     match result {
         Ok(mut data) => {
-            let has_more = data.len() > limit;
-            data.truncate(limit);
-            Json(json!({"market":market,"interval":interval,"data":data,"count":data.len(),"limit":limit,"offset":offset,"hasMore":has_more,"units":{"quoteVolume":"signed price × size sum, USDC proxy","baseVolume":"source size units"},"provenance":"OHLCV is reconstructed from observed executions; no historical mark-price or order-book candles are available."})).into_response()
+            let (has_more, next_cursor) = page.finish(&mut data, limit);
+            Json(json!({"market":market,"interval":interval,"data":data,"count":data.len(),"limit":limit,"offset":offset,"hasMore":has_more,"nextCursor":next_cursor,"units":{"quoteVolume":"signed price × size sum, USDC proxy","baseVolume":"source size units"},"provenance":"OHLCV is reconstructed from observed executions; no historical mark-price or order-book candles are available."})).into_response()
         }
         Err(e) => data_error(e).into_response(),
     }
@@ -248,24 +258,36 @@ pub async fn trades(
     if offset > MAX_OFFSET {
         return bad("offset exceeds the supported maximum");
     }
+    let scope = args.clone();
+    let (page, clause) = match Page::new(
+        "market-trades",
+        &w,
+        &scope,
+        p.cursor.as_deref(),
+        offset,
+        &mut args,
+    ) {
+        Ok(value) => value,
+        Err(e) => return e,
+    };
+    w.push_str(&clause);
     args.extend([Db::BigInt((limit + 1) as i64), Db::BigInt(offset as i64)]);
     let _permit = s.permits.acquire().await.unwrap();
     let sql = format!(
-        "SELECT timestamp::VARCHAR,coin,side,price,size,abs(price*size),trade_id::VARCHAR FROM market_executions WHERE {w} ORDER BY timestamp,trade_id LIMIT ? OFFSET ?"
+        "SELECT timestamp::VARCHAR,coin,side,price,size,abs(price*size),trade_id::VARCHAR,{} FROM market_executions WHERE {w} ORDER BY {} LIMIT ? OFFSET ?",
+        pagination::PROJECTION,
+        pagination::ORDER
     );
     let result = (|| -> duckdb::Result<Vec<Value>> {
         let c = connect(&s)?;
         rows(&c, &sql, args, |r| {
-            Ok(
-                json!({"timestamp":r.get::<_,String>(0)?,"market":r.get::<_,String>(1)?,"side":r.get::<_,Option<String>>(2)?,"price":r.get::<_,f64>(3)?,"size":r.get::<_,f64>(4)?,"notional":r.get::<_,f64>(5)?,"tradeId":r.get::<_,String>(6)?}),
-            )
+            page.mark(r, 7, json!({"timestamp":r.get::<_,String>(0)?,"market":r.get::<_,String>(1)?,"side":r.get::<_,Option<String>>(2)?,"price":r.get::<_,f64>(3)?,"size":r.get::<_,f64>(4)?,"notional":r.get::<_,f64>(5)?,"tradeId":r.get::<_,String>(6)?}))
         })
     })();
     match result {
         Ok(mut data) => {
-            let has_more = data.len() > limit;
-            data.truncate(limit);
-            Json(json!({"data":data,"count":data.len(),"limit":limit,"offset":offset,"hasMore":has_more,"units":{"notional":"absolute price × size quote-asset proxy"},"sideSemantics":"Raw source-side labels are returned without aggressor interpretation."})).into_response()
+            let (has_more, next_cursor) = page.finish(&mut data, limit);
+            Json(json!({"data":data,"count":data.len(),"limit":limit,"offset":offset,"hasMore":has_more,"nextCursor":next_cursor,"units":{"notional":"absolute price × size quote-asset proxy"},"sideSemantics":"Raw source-side labels are returned without aggressor interpretation."})).into_response()
         }
         Err(e) => data_error(e).into_response(),
     }
@@ -343,26 +365,38 @@ pub async fn liquidations(
         where_sql.push_str(" AND abs(price*size)<=?");
         args.push(Db::Double(n));
     }
+    let scope = args.clone();
+    let (page, clause) = match Page::new(
+        "market-liquidations",
+        &where_sql,
+        &scope,
+        p.cursor.as_deref(),
+        offset,
+        &mut args,
+    ) {
+        Ok(value) => value,
+        Err(e) => return e,
+    };
+    where_sql.push_str(&clause);
     args.extend([Db::BigInt((limit + 1) as i64), Db::BigInt(offset as i64)]);
     let _permit = s.permits.acquire().await.unwrap();
     let sql = format!(
-        "SELECT timestamp::VARCHAR,coin,address,direction,liquidation_method,price,size,realized_pnl,trade_id::VARCHAR FROM liquidation_fills WHERE {where_sql} ORDER BY timestamp,trade_id LIMIT ? OFFSET ?"
+        "SELECT timestamp::VARCHAR,coin,address,direction,liquidation_method,price,size,realized_pnl,trade_id::VARCHAR,{} FROM liquidation_fills WHERE {where_sql} ORDER BY {} LIMIT ? OFFSET ?",
+        pagination::PROJECTION,
+        pagination::ORDER
     );
     let result = (|| -> duckdb::Result<Vec<Value>> {
         let c = connect(&s)?;
         rows(&c, &sql, args, |r| {
             let price: f64 = r.get(5)?;
             let size: f64 = r.get(6)?;
-            Ok(
-                json!({"timestamp":r.get::<_,String>(0)?,"market":r.get::<_,String>(1)?,"account":r.get::<_,String>(2)?,"direction":r.get::<_,String>(3)?,"method":r.get::<_,Option<String>>(4)?,"price":price,"size":size,"notional":(price*size).abs(),"realizedPnl":r.get::<_,Option<f64>>(7)?,"tradeId":r.get::<_,String>(8)?}),
-            )
+            page.mark(r, 9, json!({"timestamp":r.get::<_,String>(0)?,"market":r.get::<_,String>(1)?,"account":r.get::<_,String>(2)?,"direction":r.get::<_,String>(3)?,"method":r.get::<_,Option<String>>(4)?,"price":price,"size":size,"notional":(price*size).abs(),"realizedPnl":r.get::<_,Option<f64>>(7)?,"tradeId":r.get::<_,String>(8)?}))
         })
     })();
     match result {
         Ok(mut data) => {
-            let has_more = data.len() > limit;
-            data.truncate(limit);
-            Json(json!({"data":data,"count":data.len(),"limit":limit,"offset":offset,"hasMore":has_more,"units":{"notional":"USDC proxy per fill"},"warning":"Rows are liquidation fills, not unique liquidation events."})).into_response()
+            let (has_more, next_cursor) = page.finish(&mut data, limit);
+            Json(json!({"data":data,"count":data.len(),"limit":limit,"offset":offset,"hasMore":has_more,"nextCursor":next_cursor,"units":{"notional":"USDC proxy per fill"},"warning":"Rows are liquidation fills, not unique liquidation events."})).into_response()
         }
         Err(e) => data_error(e).into_response(),
     }
