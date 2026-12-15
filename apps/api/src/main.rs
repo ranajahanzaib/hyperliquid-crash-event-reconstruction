@@ -38,8 +38,7 @@ struct AccountQuery {
     order: Option<String>,
 }
 pub(crate) fn connect(state: &App) -> duckdb::Result<Connection> {
-    let config = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
-    Connection::open_with_flags(&state.db, config)
+    crash_storage::read_only(&state.db)
 }
 pub(crate) fn data_error(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     (
@@ -264,9 +263,9 @@ async fn accounts(
 }
 #[tokio::main]
 async fn main() {
-    let root = PathBuf::from(std::env::var_os("CRASH_DATA_DIR").unwrap_or_else(|| "data".into()));
+    let root = crash_storage::data_root();
     let app = App {
-        db: root.join("processed/crash.duckdb"),
+        db: crash_storage::database_path(&root),
         permits: Arc::new(Semaphore::new(8)),
     };
     let router = Router::new()

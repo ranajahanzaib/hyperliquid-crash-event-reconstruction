@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/domain", "crates/event-detection", "crates/crash-cli", "apps/api"]
+members = ["crates/domain", "crates/ingestion", "crates/normalization", "crates/reconstruction", "crates/analytics", "crates/event-detection", "crates/storage", "crates/crash-cli", "apps/api"]
 
 [workspace.package]
 edition = "2024"
@@ -12,7 +12,7 @@ arrow = { version = "60", default-features = false, features = ["ipc"] }
 anyhow = "*"
 clap = { version = "*", features = ["derive"] }
 duckdb = { version = "*", features = ["bundled"] }
-reqwest = { version = "*", features = ["blocking", "json"] }
+reqwest = { version = "0.13", features = ["blocking", "json"] }
 serde = { version = "*", features = ["derive"] }
 serde_json = "*"
 sha2 = "*"
