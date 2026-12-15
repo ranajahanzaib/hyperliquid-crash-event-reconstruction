@@ -866,13 +866,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "crash-analytics"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "crash-domain",
+ "crash-event-detection",
+ "crash-storage",
+ "duckdb",
+ "serde_json",
+]
+
+[[package]]
 name = "crash-api"
 version = "0.1.0"
 dependencies = [
  "arrow",
  "axum",
  "chrono",
+ "crash-analytics",
  "crash-event-detection",
+ "crash-storage",
  "duckdb",
  "serde",
  "serde_json",
@@ -887,25 +902,70 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
- "crash-event-detection",
+ "crash-analytics",
+ "crash-ingestion",
+ "crash-normalization",
+ "crash-reconstruction",
+ "crash-storage",
  "duckdb",
- "polars",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]
 name = "crash-domain"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "crash-event-detection"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "duckdb",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "crash-ingestion"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "crash-domain",
+ "crash-storage",
+ "duckdb",
+ "polars",
+ "reqwest 0.13.5",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "crash-normalization"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crash-storage",
+]
+
+[[package]]
+name = "crash-reconstruction"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crash-storage",
+]
+
+[[package]]
+name = "crash-storage"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crash-domain",
+ "duckdb",
+ "serde_json",
 ]
 
 [[package]]

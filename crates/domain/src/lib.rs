@@ -248,3 +248,16 @@ mod tests {
         assert_eq!(position_side("Auto-Deleveraging"), PositionSide::Unknown);
     }
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SourceManifest {
+    pub source_url: String,
+    pub revision: String,
+    pub downloaded_at_utc: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub row_count: Option<u64>,
+    pub schema_fingerprint: Option<String>,
+    pub observed_timestamp_range: Option<[String; 2]>,
+    pub status: String,
+}

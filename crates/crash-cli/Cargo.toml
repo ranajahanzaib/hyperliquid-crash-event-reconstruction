@@ -9,13 +9,14 @@ name = "crash-cli"
 path = "src/main.rs"
 
 [dependencies]
-crash-event-detection = { path = "../event-detection", features = ["duckdb"] }
 anyhow.workspace = true
 clap.workspace = true
+crash-ingestion = { path = "../ingestion" }
+crash-normalization = { path = "../normalization" }
+crash-reconstruction = { path = "../reconstruction" }
+crash-analytics = { path = "../analytics" }
+crash-storage = { path = "../storage" }
+
+[dev-dependencies]
 duckdb.workspace = true
-reqwest.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
 chrono.workspace = true
-polars.workspace = true

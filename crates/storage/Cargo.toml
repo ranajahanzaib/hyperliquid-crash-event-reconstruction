@@ -1,0 +1,11 @@
+[package]
+name = "crash-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+duckdb.workspace = true
+serde_json.workspace = true
+crash-domain = { path = "../domain" }

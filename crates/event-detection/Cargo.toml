@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
+anyhow = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 duckdb = { workspace = true, optional = true }
 
 [features]
-duckdb = ["dep:duckdb"]
+duckdb = ["dep:duckdb", "dep:anyhow", "dep:serde_json"]
