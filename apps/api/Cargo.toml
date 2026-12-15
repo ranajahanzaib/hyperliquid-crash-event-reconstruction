@@ -9,6 +9,7 @@ name = "crash-api"
 path = "src/main.rs"
 
 [dependencies]
+crash-event-detection = { path = "../../crates/event-detection", features = ["duckdb"] }
 arrow.workspace = true
 axum.workspace = true
 duckdb.workspace = true

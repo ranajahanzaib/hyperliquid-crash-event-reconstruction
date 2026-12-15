@@ -336,11 +336,43 @@ fn btc_phases(c: &duckdb::Connection) -> duckdb::Result<Value> {
     )
 }
 
+fn attach_detected_phases(c: &duckdb::Connection, value: &mut Value) -> duckdb::Result<()> {
+    let phases = query_rows(
+        c,
+        "SELECT market,phase,from_ms,to_ms,to_exclusive,available_at_ms,detection_mode FROM event_phases ORDER BY from_ms,to_ms",
+        vec![],
+        |r| {
+            Ok(
+                json!({"market":r.get::<_,String>(0)?,"phase":r.get::<_,String>(1)?,
+            "fromMs":r.get::<_,i64>(2)?,"toMs":r.get::<_,i64>(3)?,"toExclusive":r.get::<_,bool>(4)?,
+            "availableAtMs":r.get::<_,i64>(5)?,"mode":r.get::<_,String>(6)?}),
+            )
+        },
+    )?;
+    let metadata = query_rows(
+        c,
+        "SELECT market,detection_mode,as_of_ms,config_json,methodology FROM event_detection_metadata",
+        vec![],
+        |r| {
+            let config: String = r.get(3)?;
+            Ok(
+                json!({"market":r.get::<_,String>(0)?,"mode":r.get::<_,String>(1)?,
+                "asOfMs":r.get::<_,i64>(2)?,"config":serde_json::from_str::<Value>(&config).unwrap_or(Value::Null),
+                "methodology":r.get::<_,String>(4)?}),
+            )
+        },
+    )?;
+    value["phases"] = json!(phases);
+    value["detection"] = metadata.into_iter().next().unwrap_or(Value::Null);
+    Ok(())
+}
+
 pub async fn events(State(s): State<App>) -> Response {
     let _permit = s.permits.acquire().await.unwrap();
     let result = (|| -> duckdb::Result<Value> {
         let c = connect(&s)?;
         let mut v = btc_phases(&c)?;
+        attach_detected_phases(&c, &mut v)?;
         v["events"] = if v["event"].is_null() {
             json!([])
         } else {
@@ -363,14 +395,13 @@ pub async fn phases(State(s): State<App>) -> Response {
     let result = (|| -> duckdb::Result<Value> {
         let c = connect(&s)?;
         let mut v = btc_phases(&c)?;
+        attach_detected_phases(&c, &mut v)?;
         v["coverage"] = coverage_json(DEFAULT_FROM, DEFAULT_TO);
         v["units"] = json!({"timestamp":"UTC epoch milliseconds","price":"observed execution quote-asset units"});
         v["provenance"] = json!(
             "Phase boundaries use observed BTC five-minute candle highs and lows; they are retrospective descriptive intervals."
         );
-        v["methodology"] = json!(
-            "Pre-crash begins at first observed BTC candle and ends at the running high preceding the deepest observed drawdown; crash ends at that trough candle; the remainder is post-trough."
-        );
+        v["methodology"] = json!(crash_event_detection::METHODOLOGY);
         Ok(v)
     })();
     match result {
@@ -393,21 +424,25 @@ pub async fn annotations(State(s): State<App>, Query(q): Query<WindowQuery>) -> 
     let _permit = s.permits.acquire().await.unwrap();
     let result = (|| -> duckdb::Result<Value> {
         let c = connect(&s)?;
-        let mut sql="SELECT epoch_ms(timestamp)-epoch_ms(timestamp)%300000 AS timestamp_ms,coin,count(*) fills,sum(abs(price*size)) notional FROM liquidation_fills WHERE epoch_ms(timestamp)>=? AND epoch_ms(timestamp)<?".to_string();
+        let mut sql="SELECT annotation_type,timestamp_ms,market,liquidation_fills,notional,value,threshold,available_at_ms,detection_mode,provenance,scope FROM event_annotations WHERE timestamp_ms>=? AND timestamp_ms<?".to_string();
         let mut p = vec![Db::BigInt(from), Db::BigInt(to)];
         if let Some(m) = &q.market {
-            sql.push_str(" AND coin=?");
+            sql.push_str(" AND market=?");
             p.push(Db::Text(m.clone()));
         }
-        sql.push_str(" GROUP BY 1,2 ORDER BY notional DESC,timestamp_ms,coin LIMIT ?");
+        sql.push_str(" ORDER BY CASE WHEN annotation_type='liquidation-intensity' THEN 1 ELSE 0 END, CASE WHEN annotation_type='liquidation-intensity' THEN notional END DESC, timestamp_ms DESC,market LIMIT ?");
         p.push(Db::BigInt(limit as i64));
         let data = query_rows(&c, &sql, p, |r| {
             Ok(
-                json!({"type":"liquidation-intensity","timestampMs":r.get::<_,i64>(0)?,"market":r.get::<_,String>(1)?,"fills":r.get::<_,i64>(2)?,"notional":r.get::<_,f64>(3)?}),
+                json!({"type":r.get::<_,String>(0)?,"timestampMs":r.get::<_,i64>(1)?,"market":r.get::<_,Option<String>>(2)?,
+                    "fills":r.get::<_,Option<i64>>(3)?,"notional":r.get::<_,Option<f64>>(4)?,
+                    "value":r.get::<_,Option<f64>>(5)?,"threshold":r.get::<_,Option<f64>>(6)?,
+                    "availableAtMs":r.get::<_,i64>(7)?,"mode":r.get::<_,String>(8)?,"provenance":r.get::<_,String>(9)?,
+                    "scope":r.get::<_,String>(10)?}),
             )
         })?;
         Ok(
-            json!({"data":data,"count":data.len(),"coverage":coverage_json(from,to),"units":{"notional":"absolute price × size quote-asset proxy"},"provenance":"Annotations identify the highest observed five-minute liquidation-notional buckets; they do not assert causality."}),
+            json!({"data":data,"count":data.len(),"coverage":coverage_json(from,to),"units":{"notional":"absolute price × size quote-asset proxy"},"provenance":"Canonical liquidation buckets and detector annotations; retrospective landmarks are available only at the end of the detection window."}),
         )
     })();
     match result {

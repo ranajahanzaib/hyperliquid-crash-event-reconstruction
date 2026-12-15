@@ -384,48 +384,6 @@ FROM buckets;
 CREATE OR REPLACE TABLE trade_size_histograms AS SELECT * FROM market_trade_size_distribution;
 "#,
         ),
-        (
-            "event_phases",
-            r#"
-
-CREATE OR REPLACE TABLE event_phases AS
-WITH running AS (
-  SELECT timestamp_ms,high,low,
-         max(high) OVER(ORDER BY timestamp_ms ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) running_high,
-         arg_max(timestamp_ms,high) OVER(ORDER BY timestamp_ms ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) peak_timestamp_ms
-  FROM candles_5m WHERE coin='BTC'
-), bounded AS (
-  SELECT *,low/running_high-1 drawdown FROM running
-), summary AS (
-  SELECT min(timestamp_ms) first_ms,max(timestamp_ms)+300000 end_ms,
-         arg_min(timestamp_ms,drawdown) trough_ms,
-         arg_min(peak_timestamp_ms,drawdown) peak_ms,
-         arg_min(running_high,drawdown) peak_price,
-         arg_min(low,drawdown) trough_price,
-         min(drawdown) drawdown FROM bounded
-)
-SELECT 'october-10-2025' event_id,'BTC' market,'pre-crash' phase,first_ms from_ms,peak_ms to_ms,true to_exclusive,
-       peak_ms peak_timestamp_ms,peak_price,trough_ms trough_timestamp_ms,trough_price,drawdown*100 peak_to_trough_drawdown_pct
-FROM summary WHERE first_ms IS NOT NULL
-UNION ALL
-SELECT 'october-10-2025','BTC','crash',peak_ms,least(trough_ms+300000,end_ms),true,peak_ms,peak_price,trough_ms,trough_price,drawdown*100
-FROM summary WHERE first_ms IS NOT NULL
-UNION ALL
-SELECT 'october-10-2025','BTC','post-trough',least(trough_ms+300000,end_ms),end_ms,true,peak_ms,peak_price,trough_ms,trough_price,drawdown*100
-FROM summary WHERE first_ms IS NOT NULL;
-"#,
-        ),
-        (
-            "event_annotations",
-            r#"
-
-CREATE OR REPLACE TABLE event_annotations AS
-SELECT 'liquidation-intensity' annotation_type,epoch_ms(timestamp)-epoch_ms(timestamp)%300000 timestamp_ms,
-       coin market,count(*) liquidation_fills,sum(abs(price*size)) notional,
-       'Highest observed five-minute liquidation-notional buckets; descriptive, not causal.' provenance
-FROM liquidation_fills GROUP BY timestamp_ms,coin;
-"#,
-        ),
     ];
     for (table, statement) in statements {
         c.execute_batch(statement)
@@ -433,6 +391,123 @@ FROM liquidation_fills GROUP BY timestamp_ms,coin;
     }
     materialize_quality_report(c).context("materialize data_quality_reports table")?;
     materialize_dataset_manifests(c).context("materialize dataset_manifests table")?;
+    Ok(())
+}
+
+fn materialize_detection(c: &Connection) -> Result<()> {
+    use crash_event_detection::{
+        DetectionConfig, DetectionMode, EVENT_END_MS, EVENT_START_MS, detect,
+        storage::load_observations,
+    };
+    let config = match std::env::var("CRASH_EVENT_DETECTION_CONFIG") {
+        Ok(value) => serde_json::from_str::<DetectionConfig>(&value)
+            .context("invalid CRASH_EVENT_DETECTION_CONFIG JSON")?,
+        Err(std::env::VarError::NotPresent) => DetectionConfig::default(),
+        Err(error) => return Err(error.into()),
+    };
+    config.validate().map_err(anyhow::Error::msg)?;
+    let observations = load_observations(c, EVENT_START_MS, EVENT_END_MS)?;
+    let report = detect(
+        &observations,
+        config,
+        DetectionMode::Retrospective,
+        EVENT_END_MS,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let config_json = serde_json::to_string(&report.config)?;
+    c.execute_batch(r#"
+      CREATE OR REPLACE TABLE event_phases (
+        event_id VARCHAR, market VARCHAR, phase VARCHAR, from_ms BIGINT, to_ms BIGINT,
+        to_exclusive BOOLEAN, available_at_ms BIGINT, detection_mode VARCHAR);
+      CREATE OR REPLACE TABLE event_annotations (
+        annotation_type VARCHAR, timestamp_ms BIGINT, market VARCHAR, liquidation_fills BIGINT,
+        notional DOUBLE, value DOUBLE, threshold DOUBLE, available_at_ms BIGINT,
+        detection_mode VARCHAR, provenance VARCHAR, scope VARCHAR);
+      CREATE OR REPLACE TABLE event_detection_signals (
+        market VARCHAR, timestamp_ms BIGINT, available_at_ms BIGINT, phase_available_at_ms BIGINT,
+        close DOUBLE, log_return DOUBLE, return_z DOUBLE, volume_z DOUBLE, liquidation_z DOUBLE,
+        liquidation_notional DOUBLE, global_liquidation_z DOUBLE, global_liquidation_notional DOUBLE,
+        drawdown_pct DOUBLE, sell_share DOUBLE, sell_accelerating BOOLEAN,
+        change_point VARCHAR, change_point_stat DOUBLE, synchronized_markets BIGINT, observed_markets BIGINT, sync_fraction DOUBLE, phase VARCHAR);
+      CREATE OR REPLACE TABLE event_detection_metadata (
+        market VARCHAR, detection_mode VARCHAR, as_of_ms BIGINT, config_json VARCHAR, methodology VARCHAR);
+      INSERT INTO event_annotations
+      SELECT 'liquidation-intensity',timestamp_ms,coin,count(*),sum(abs(price*size)),
+             sum(abs(price*size)),NULL,timestamp_ms+300000,'observed',
+             'Canonical liquidation fills in this five-minute UTC bucket; descriptive, not causal.','market'
+      FROM (SELECT *,epoch_ms(timestamp)-epoch_ms(timestamp)%300000 timestamp_ms FROM liquidation_fills)
+      GROUP BY timestamp_ms,coin;
+      BEGIN TRANSACTION;
+    "#)?;
+    {
+        let mut phases =
+            c.prepare("INSERT INTO event_phases VALUES ('october-10-2025',?,?,?,?,?,?,?)")?;
+        for p in &report.phases {
+            phases.execute(duckdb::params![
+                report.config.market,
+                p.phase.as_str(),
+                p.from_ms,
+                p.to_ms,
+                p.to_exclusive,
+                p.available_at_ms,
+                report.mode.as_str()
+            ])?;
+        }
+        let mut annotations =
+            c.prepare("INSERT INTO event_annotations VALUES (?,?,?,NULL,NULL,?,?,?,?,?,?)")?;
+        for a in &report.annotations {
+            annotations.execute(duckdb::params![
+                a.kind,
+                a.timestamp_ms,
+                (a.scope == "reference-market").then_some(report.config.market.as_str()),
+                a.value,
+                a.threshold,
+                a.available_at_ms,
+                report.mode.as_str(),
+                a.provenance,
+                a.scope
+            ])?;
+        }
+        let mut signals = c.prepare(
+            "INSERT INTO event_detection_signals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        )?;
+        for s in &report.signals {
+            signals.execute(duckdb::params![
+                report.config.market,
+                s.timestamp_ms,
+                s.available_at_ms,
+                s.phase_available_at_ms,
+                s.close,
+                s.log_return,
+                s.return_z,
+                s.volume_z,
+                s.liquidation_z,
+                s.liquidation_notional,
+                s.global_liquidation_z,
+                s.global_liquidation_notional,
+                s.drawdown_pct,
+                s.sell_share,
+                s.sell_accelerating,
+                s.change_point,
+                s.change_point_stat,
+                s.synchronized_markets as i64,
+                s.observed_markets as i64,
+                s.sync_fraction,
+                s.phase.as_str()
+            ])?;
+        }
+        c.execute(
+            "INSERT INTO event_detection_metadata VALUES (?,?,?,?,?)",
+            duckdb::params![
+                report.config.market,
+                report.mode.as_str(),
+                report.as_of_ms,
+                config_json,
+                report.methodology
+            ],
+        )?;
+    }
+    c.execute_batch("COMMIT")?;
     Ok(())
 }
 
@@ -794,6 +869,7 @@ FROM grouped g JOIN totals t USING(coin);
 
     c.execute_batch("CREATE OR REPLACE TABLE market_metrics AS WITH executions AS (SELECT coin,count(*) trade_count,sum(abs(price*size)) quote_volume,sum(size) base_volume,sum(abs(price*size))/NULLIF(sum(size),0) vwap,first(price ORDER BY timestamp,trade_id) open_price,last(price ORDER BY timestamp,trade_id) close_price,max(price) high_price,min(price) low_price,last(price ORDER BY timestamp,trade_id)-first(price ORDER BY timestamp,trade_id) absolute_price_change,(last(price ORDER BY timestamp,trade_id)/NULLIF(first(price ORDER BY timestamp,trade_id),0)-1)*100 percentage_price_change_pct,max(abs(price*size)) largest_execution,arg_min(epoch_ms(timestamp),price) time_of_observed_low_ms FROM market_executions GROUP BY coin), participants AS (SELECT coin,count(DISTINCT address) participants FROM account_fills GROUP BY coin), dd AS (SELECT coin,min(drawdown_pct) max_drawdown_pct,arg_min(timestamp_ms,drawdown_pct) time_of_max_drawdown_ms,min(decline_15m_pct) max_short_window_decline_15m_pct,arg_min(timestamp_ms,decline_15m_pct) time_of_max_short_window_decline_ms FROM market_drawdown_5m GROUP BY coin) SELECT e.*,p.participants,s.mean_base_size,s.median_base_size,s.p90_base_size,s.p99_base_size,s.mean_notional,s.median_notional,s.p90_notional,s.p95_notional,s.p99_notional,d.max_drawdown_pct,d.time_of_max_drawdown_ms,d.max_short_window_decline_15m_pct,d.time_of_max_short_window_decline_ms FROM executions e LEFT JOIN participants p USING(coin) LEFT JOIN market_trade_size_summary s USING(coin) LEFT JOIN dd d USING(coin)")?;
     materialize_canonical_tables(&c)?;
+    materialize_detection(&c).context("materialize event detection")?;
 
     println!(
         "Computed market statistics, canonical market/account/liquidation tables, event phases and annotations, quality reports, source manifests, recovery, activity, volatility, aggressor flow/CVD, and configurable trade-size distributions."
@@ -828,6 +904,11 @@ fn aggregate() -> Result<()> {
         ("trade_size_histograms", "trade_size_histograms.parquet"),
         ("event_phases", "event_phases.parquet"),
         ("event_annotations", "event_annotations.parquet"),
+        ("event_detection_signals", "event_detection_signals.parquet"),
+        (
+            "event_detection_metadata",
+            "event_detection_metadata.parquet",
+        ),
         ("data_quality_reports", "data_quality_reports.parquet"),
         ("dataset_manifests", "dataset_manifests.parquet"),
         ("market_drawdown_5m", "market_drawdown_5m.parquet"),
