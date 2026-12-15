@@ -1,0 +1,12 @@
+[package]
+name = "crash-event-detection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+duckdb = { workspace = true, optional = true }
+
+[features]
+duckdb = ["dep:duckdb"]

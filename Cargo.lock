@@ -872,6 +872,7 @@ dependencies = [
  "arrow",
  "axum",
  "chrono",
+ "crash-event-detection",
  "duckdb",
  "serde",
  "serde_json",
@@ -886,6 +887,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "crash-event-detection",
  "duckdb",
  "polars",
  "reqwest 0.13.5",
@@ -897,6 +899,14 @@ dependencies = [
 [[package]]
 name = "crash-domain"
 version = "0.1.0"
+
+[[package]]
+name = "crash-event-detection"
+version = "0.1.0"
+dependencies = [
+ "duckdb",
+ "serde",
+]
 
 [[package]]
 name = "crc32fast"

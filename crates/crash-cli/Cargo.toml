@@ -9,6 +9,7 @@ name = "crash-cli"
 path = "src/main.rs"
 
 [dependencies]
+crash-event-detection = { path = "../event-detection", features = ["duckdb"] }
 anyhow.workspace = true
 clap.workspace = true
 duckdb.workspace = true

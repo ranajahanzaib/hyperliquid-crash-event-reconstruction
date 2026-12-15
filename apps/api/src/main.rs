@@ -13,6 +13,7 @@ use tokio::sync::Semaphore;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 mod analysis_handlers;
+mod event_detection;
 mod handlers;
 mod market_handlers;
 mod replay_handlers;
@@ -274,6 +275,10 @@ async fn main() {
         .route("/api/v1/coverage", get(analysis_handlers::coverage))
         .route("/api/v1/events", get(analysis_handlers::events))
         .route("/api/v1/events/phases", get(analysis_handlers::phases))
+        .route(
+            "/api/v1/analysis/event-detection",
+            get(event_detection::detection),
+        )
         .route(
             "/api/v1/events/annotations",
             get(analysis_handlers::annotations),
