@@ -11,6 +11,33 @@ test("overview loads and labels automated fixture records", async ({ page }) => 
   await expect(page.getByText(/historical order-book depth is not available/i)).toBeVisible();
 });
 
+test("overview chart controls and secondary modules use synchronized fixture data", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Multi-asset crash chart" })).toBeVisible();
+  for (const title of ["Liquidation timeline", "Long vs short liquidations", "Worst-performing markets",
+    "Most actively traded markets", "Market drawdown heatmap", "Largest observed executions",
+    "Detected event timeline", "Cross-market recovery"]) {
+    await expect(page.getByRole("heading", { name: title })).toBeVisible();
+  }
+  const eth = page.getByRole("button", { name: "ETH", exact: true });
+  await expect(eth).toHaveAttribute("aria-pressed", "true");
+  await eth.click();
+  await expect(eth).toHaveAttribute("aria-pressed", "false");
+  await eth.click();
+  await page.getByLabel("Price mode").selectOption("index");
+  await expect(page.locator(".overview-tooltip")).toContainText("94.50");
+  const end = page.getByRole("slider", { name: "Window end" });
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await expect(end).not.toHaveValue("11");
+  await page.getByRole("button", { name: "Reset view" }).click();
+  await expect(end).toHaveValue("11");
+  await page.getByLabel("Add market").selectOption("SOL");
+  await expect(page.getByRole("button", { name: "SOL", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "Fullscreen" }).click();
+  await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeVisible();
+  await page.getByRole("button", { name: "Exit fullscreen" }).click();
+});
+
 test("market search, drill-down, URL state, and CSV export work with observed rows", async ({ page }) => {
   await page.goto("/markets");
   await expect(page.getByRole("heading", { name: "Market explorer" })).toBeVisible();

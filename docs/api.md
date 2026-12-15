@@ -11,6 +11,8 @@ The Axum service listens on port 8080 by default. All routes are under `/api/v1`
 | `GET /api/v1/events/phases`                    | Materialized retrospective detector phases and configuration |
 | `GET /api/v1/events/annotations?from_ms=...&to_ms=...` | Observed liquidation buckets and detector annotations, with optional market and time filters |
 | `GET /api/v1/overview`                        | Derived execution/liquidation summaries and observed BTC one-minute bars                                       |
+| `GET /api/v1/overview/dashboard`              | Event overview KPIs, five-minute price and activity series, rankings, phases, drawdowns, executions, and recovery |
+| `GET /api/v1/overview/series?market=BTC`      | Five-minute observed close, volume, and 15-minute realized volatility for a selected market |
 | `GET /api/v1/markets?limit=182&sort=volume`   | Market summaries, five-minute price sparkline, liquidation totals, capped to 500; `sort=drawdown` orders by return |
 | `GET /api/v1/markets/{market}`                | Per-market observed execution and liquidation totals, optionally restricted to a UTC time window |
 | `GET /api/v1/markets/{market}/candles?interval=1m&from_ms=...&to_ms=...&limit=500&offset=0` | Reconstructed OHLCV bars at `1s`, `5s`, `15s`, `30s`, `1m`, `5m`, `15m`, or `1h` |
@@ -59,3 +61,5 @@ Trade routes accept `market`, inclusive UTC `from_ms`, exclusive UTC `to_ms`, an
 The account list accepts `limit` (maximum 500), `offset` (maximum 100,000), and sort keys `address`, `fillRows`, `markets`, `turnover`, `realizedPnl`, `fees`, `liquidationFills`, or `liquidationNotional`, with `order=asc|desc`. Account activity includes source-row trade-size distribution and up to 500 chronological position-direction transitions; those fields describe account-side records and do not imply unique market trades or account intent.
 
 Position-side liquidation totals use the dataset's `direction` suffix. Unknown sides remain unclassified. Market and account concentration are descriptive of observed fill notional; the API does not infer event causality or group fills into unique liquidation events. The five-minute timeline omits empty intervals rather than interpolating them.
+
+The overview dashboard initially returns up to eight market price series, prioritizing BTC, ETH, SOL, and HYPE before markets ranked by execution notional. Other markets load on selection through the series route. Up to eight markets can be displayed at once. Volatility is the 15-minute realized log-return measure. Drawdown heatmap rows cover the twelve markets with the deepest observed drawdowns. Coverage timestamps identify the first and last observed five-minute buckets.

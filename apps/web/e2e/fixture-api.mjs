@@ -18,6 +18,19 @@ const summary = { fills: 2, notional: 300, accounts: 2, markets: 2, longNotional
 const listing = { data: [{ address, accountFillRows: 2, markets: 1, accountSideTurnover: 400, realizedPnl: 5, fees: 2, liquidationFills: 1, liquidationNotional: 200 }], count: 1, limit: 50, offset: 0, hasMore: false, warning: "Automated test fixture data only." };
 const activity = { marketBreakdown: [{ market: "BTC", fillRows: 2, accountSideTurnover: 400, realizedPnl: 5, fees: 2 }], tradeSizeDistribution: { buckets: [{ bucket: "100–500", fillRows: 2, fillShare: 1, notional: 400, notionalShare: 1 }], summary: { fillRows: 2, largest: 200, percentiles: { p50: 100, p90: 200, p99: 200 } }, warning: "Automated test fixture data only." }, positionDirectionTransitions: [], realizedPnlTimeline: { interval: "5 minute", data: [{ timestampMs: firstTime, fillRows: 2, accountSideTurnover: 400, realizedPnl: 5, cumulativeRealizedPnl: 5 }] }, executionHistory: { data: [{ timestamp: "2025-10-10 00:00:00", market: "BTC", side: "B", direction: "Long", price: 100, size: 2, notional: 200, realizedPnl: 5, fee: 1, crossed: true, tradeId: "fixture-trade" }], hasMore: false, limit: 100 }, liquidationHistory: [], warning: "Automated test fixture data only." };
 
+const buckets = Array.from({ length: 12 }, (_, i) => ({ timestamp_ms: firstTime + i * 300_000, volume: 10000 + i * 500, liquidation: 200 + i * 10, long_notional: 150 + i * 10, short_notional: 50, unknown_notional: 0 }));
+const dashboard = {
+  summary: { quote_volume: 153000, executions: 20, participants: 2, affected_markets: 2, liquidation_notional: 3060 },
+  markets: [{ coin: "BTC", trade_count: 12, quote_volume: 100000, percentage_price_change_pct: -5, max_drawdown_pct: -6 }, { coin: "ETH", trade_count: 8, quote_volume: 53000, percentage_price_change_pct: 4, max_drawdown_pct: -2 }, { coin: "SOL", trade_count: 4, quote_volume: 10000, percentage_price_change_pct: -2, max_drawdown_pct: -3 }],
+  series: ["BTC", "ETH"].flatMap((coin, c) => buckets.map((b, i) => ({ coin, timestamp_ms: b.timestamp_ms, close: c ? 50 + i * .2 : 100 - i * .5, quote_volume: b.volume / 2, volatility: i < 3 ? null : .01 + i * .001 }))),
+  activity: buckets,
+  heatmap: ["BTC", "ETH"].flatMap((coin, c) => buckets.map((b, i) => ({ coin, timestamp_ms: b.timestamp_ms, drawdown_pct: -i * (c ? .18 : .5) }))),
+  largestTrades: [{ coin: "BTC", timestamp_ms: firstTime, trade_id: "fixture-1", price: 100, size: 2, notional: 200, side: "B" }],
+  phases: [{ phase: "selloff", market: "BTC", from_ms: firstTime, to_ms: firstTime + 1800000, available_at_ms: firstTime + 3300000 }],
+  recovery: [{ coin: "BTC", reference_price: 100, event_low: 94, final_close: 95, loss_recovered_pct: 16.67, full_recovery_reached: false }],
+  coverage: { firstMs: firstTime, lastMs: buckets.at(-1).timestamp_ms }, provenance: "Automated test fixture data only.",
+};
+
 function send(response, status = 200) {
   response.writeHead(status, { "content-type": "application/json; charset=utf-8", "x-fixture-source": "test-only" });
   response.end(JSON.stringify(response.payload));
@@ -26,6 +39,12 @@ function send(response, status = 200) {
 const server = createServer((request, response) => {
   const url = new URL(request.url ?? "/", "http://127.0.0.1:8182");
   if (url.pathname === "/health") { response.writeHead(200); response.end("test fixture service ready"); return; }
+  if (url.pathname === "/api/v1/overview/dashboard") { response.payload = dashboard; send(response); return; }
+  if (url.pathname === "/api/v1/overview/series") {
+    const coin = url.searchParams.get("market");
+    response.payload = { data: coin === "SOL" ? buckets.map((b, i) => ({ coin, timestamp_ms: b.timestamp_ms, close: 20 - i * .04, quote_volume: b.volume, volatility: .02 })) : [] };
+    send(response); return;
+  }
   if (url.pathname === "/api/v1/overview") { response.payload = { raw: { accountFills: 2, participants: 2, markets: 2 }, executions: { count: 2, quoteNotional: 600, markets: 2 }, liquidations: { fills: 2, notional: 300, accounts: 2 }, peakLiquidationMinute: { timestamp: "2025-10-10 00:00:00", notional: 200 }, btcCandles: candles }; send(response); return; }
   if (url.pathname === "/api/v1/markets") { response.payload = { data: markets, units: { quoteNotional: "fixture" } }; send(response); return; }
   if (url.pathname.startsWith("/api/v1/liquidations")) {

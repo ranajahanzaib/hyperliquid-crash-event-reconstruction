@@ -17,6 +17,7 @@ mod event_detection;
 mod handlers;
 mod market_handlers;
 mod market_research;
+mod overview_dashboard;
 mod replay_handlers;
 mod trade_handlers;
 
@@ -284,6 +285,11 @@ async fn main() {
             get(analysis_handlers::annotations),
         )
         .route("/api/v1/overview", get(overview))
+        .route(
+            "/api/v1/overview/dashboard",
+            get(overview_dashboard::dashboard),
+        )
+        .route("/api/v1/overview/series", get(overview_dashboard::series))
         .route(
             "/api/v1/analysis/correlation",
             get(analysis_handlers::correlation),
